@@ -88,3 +88,85 @@ fn poolside_forced_grammar_keeps_bare_call_frame() {
 
     assert!(accepts(&forced, call));
 }
+
+#[test]
+fn hy4_auto_grammar_admits_atomic_arg_key_after_tool_name() {
+    let vocab = hy4_vocab();
+    let call_open_id = vocab
+        .iter()
+        .position(|t| t == "<tool_call:opensource>")
+        .unwrap() as u32;
+    let call_close_id = vocab
+        .iter()
+        .position(|t| t == "</tool_call:opensource>")
+        .unwrap() as u32;
+    let calls_open_id = vocab
+        .iter()
+        .position(|t| t == "<tool_calls:opensource>")
+        .unwrap() as u32;
+    let arg_key_open_id = vocab
+        .iter()
+        .position(|t| t == "<arg_key:opensource>")
+        .unwrap() as u32;
+    assert_eq!(arg_key_open_id, 135);
+
+    let mut tools = test_tool_defs();
+    tools.push(ToolDefinition {
+        tool_type: "function".to_string(),
+        function: crate::tool_parser::FunctionDefinition {
+            name: "ping".to_string(),
+            description: None,
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {}
+            })),
+        },
+    });
+
+    let mut engine = GrammarEngine::new(&vocab, &[130]).unwrap();
+    let compiled = engine
+        .compile_poolside_family_tool_grammar(&tools, true, &HY4_TAGS, VALUE_CLOSE)
+        .expect("compile must succeed");
+    let mut state = GrammarState::new(&compiled, engine.vocab_size()).unwrap();
+
+    // Accept `<tool_calls:opensource><tool_call:opensource>` as atomic tokens,
+    // followed by the tool name bytes `get_weather`.
+    assert!(state.accept_token(calls_open_id));
+    assert!(state.accept_token(call_open_id));
+    for &b in b"get_weather" {
+        assert!(state.accept_token(u32::from(b)));
+    }
+
+    state.fill_bitmask();
+    assert!(
+        state.is_token_allowed(arg_key_open_id),
+        "atomic <arg_key:opensource> token (id {arg_key_open_id}) must be allowed immediately after tool name"
+    );
+    assert!(state.accept_token(arg_key_open_id));
+
+    // Parameterless tool (`ping`) must admit the atomic `</tool_call:opensource>` closer.
+    let mut ping_state = GrammarState::new(&compiled, engine.vocab_size()).unwrap();
+    assert!(ping_state.accept_token(calls_open_id));
+    assert!(ping_state.accept_token(call_open_id));
+    for &b in b"ping" {
+        assert!(ping_state.accept_token(u32::from(b)));
+    }
+    ping_state.fill_bitmask();
+    assert!(
+        ping_state.is_token_allowed(call_close_id),
+        "atomic </tool_call:opensource> token must be allowed after parameterless tool name"
+    );
+    assert!(ping_state.accept_token(call_close_id));
+
+    // Unknown tool names after `<tool_call:opensource>` must be rejected once
+    // the shared opener trigger engages.
+    let mut bad_state = GrammarState::new(&compiled, engine.vocab_size()).unwrap();
+    assert!(bad_state.accept_token(calls_open_id));
+    assert!(bad_state.accept_token(call_open_id));
+    bad_state.fill_bitmask();
+    assert!(
+        !bad_state.is_token_allowed(u32::from(b'u')),
+        "unregistered tool prefix must be masked after <tool_call:opensource>"
+    );
+    assert!(!bad_state.accept_token(u32::from(b'u')));
+}

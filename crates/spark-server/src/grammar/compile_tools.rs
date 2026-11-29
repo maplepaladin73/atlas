@@ -855,10 +855,21 @@ impl GrammarEngine {
             return Err(GrammarError::NoTools);
         }
 
-        // In automatic mode, wait until the registered tool name follows
-        // the opener. This keeps a quoted/code literal `<tool_call>` in free
-        // text while still engaging the grammar before the first argument.
-        let triggers = if use_triggers {
+        // In automatic mode, Poolside v1 waits until the registered tool name
+        // follows `<tool_call>` so a quoted/code literal `<tool_call>` can stay
+        // in free text. Formats with dedicated atomic call/key tokens (HY4's
+        // `<tool_call:opensource>` and `<arg_key:opensource>`) instead trigger
+        // on the shared `<{call}>` opener: a per-tool trigger ending in `<`
+        // (`<tool_call:opensource>{name}<`) keeps xgrammar inside `TagDispatch`
+        // across the opening `<` of `<arg_key:opensource>`, which splits the
+        // atomic `<arg_key:opensource>` token across the dispatch-to-tag
+        // boundary and causes xgrammar to reject token 120040 (`<arg_key:opensource>`).
+        // Keeping `begin` as `<{call}>{name}<` (or `</` for parameterless tools)
+        // under the shared `<{call}>` trigger lets xgrammar dispatch on the
+        // opener, constrain the tool name immediately, and inline `<` +
+        // `arg_key:opensource>` inside the tag rule so the atomic token is
+        // admitted.
+        let triggers = if use_triggers && !tags.atomic_call_marker {
             let mut seen = HashMap::<String, bool>::new();
             tag_entries
                 .iter()
