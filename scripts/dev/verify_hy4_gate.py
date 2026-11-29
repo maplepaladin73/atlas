@@ -65,6 +65,7 @@ def verify_wide_prefill(url: str, model: str, min_tokens: int) -> None:
         ],
         "temperature": 0.0,
         "max_tokens": 32,
+        "reasoning_effort": "none",
     }
     t0 = time.monotonic()
     resp = post_chat(url, payload)
@@ -143,6 +144,7 @@ def verify_prefix_cache_parity(url: str, model: str, chunk_tokens: int) -> None:
         "messages": [{"role": "user", "content": shared_prefix + question}],
         "temperature": 0.0,
         "max_tokens": 64,
+        "reasoning_effort": "none",
     }
     t0 = time.monotonic()
     cold = post_chat(url, payload)
