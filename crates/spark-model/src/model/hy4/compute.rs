@@ -45,7 +45,7 @@ impl Runtime<'_> {
                             self.highway,
                             &data.history,
                             token,
-                            state.engram.as_mut().context("Hy4 Engram state missing")?,
+                            data.engram.as_mut().context("Hy4 Engram state missing")?,
                             s.comm.as_deref(),
                             stream,
                         )?;
@@ -80,7 +80,7 @@ impl Runtime<'_> {
                         self.normed,
                         self.output,
                         1,
-                        &mut state.ffn,
+                        &mut data.ffn,
                         s.comm.as_deref(),
                         stream,
                     )?;

@@ -471,4 +471,12 @@ fn multi_tile_dsa_prefill_offsets_key_query_and_head_weights_per_tile() {
     // 128 rows on DSA = 2 causal tiles of 64 rows:
     // 13 outer launches (TP=1) + 2 tiles * 11 launches/tile = 35 launches.
     assert_eq!(gpu.launch_count(), 13 + 2 * 11);
+    // A second layer's AttentionCache reuses the backend op_cache batch
+    // scratch without allocating duplicate per-layer BatchScratch buffers.
+    let mut cache2 = AttentionCache::new(&a, 512, 64).unwrap();
+    let allocs_before = gpu.alloc_count();
+    cache2
+        .forward(DevicePtr(1), DevicePtr(2), &positions, None, 11)
+        .unwrap();
+    assert_eq!(gpu.alloc_count(), allocs_before);
 }

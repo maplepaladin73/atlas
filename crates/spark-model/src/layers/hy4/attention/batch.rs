@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{AttentionCache, Hy4Attention, memory::Owned};
+use super::{AttentionCache, Hy4Attention};
 use crate::layers::hy4::batch::{self, MAX_ROWS};
 use crate::layers::hy4::timing;
 use anyhow::{Result, ensure};
@@ -18,7 +18,7 @@ pub(super) fn causal_rows(window: Option<usize>, slots: usize) -> usize {
 }
 
 pub(super) struct BatchScratch<'a> {
-    _memory: Owned<'a>,
+    _marker: std::marker::PhantomData<&'a ()>,
     shares: DevicePtr,
     qc: DevicePtr,
     kv: DevicePtr,
@@ -40,43 +40,49 @@ pub(super) struct BatchScratch<'a> {
 }
 impl<'a> BatchScratch<'a> {
     fn new(a: &Hy4Attention<'a>) -> Result<Self> {
-        let mut m = Owned::new(a.memory.gpu);
+        let gpu = a.memory.gpu;
+        let op = gpu.op_cache();
+        let raw = |tag, bytes| op.scratch(gpu, tag, bytes);
         let max_groups = a.max_context.div_ceil(4);
         let tile_rows = a.window.map_or(INDEXED_TILE_ROWS, |_| {
             batch::swa_tile_rows().max(batch::SWA_TILE_ROWS)
         });
         let (quant, scales, scores) = match &a.index {
             Some(ix) => (
-                m.alloc(tile_rows * ix.heads * 128)?,
-                m.alloc(tile_rows * ix.heads * 4)?,
-                m.alloc(tile_rows * max_groups * 4)?,
+                raw("hy4_attn_quant", tile_rows * ix.heads * 128)?,
+                raw("hy4_attn_scales", tile_rows * ix.heads * 4)?,
+                raw("hy4_attn_scores", tile_rows * max_groups * 4)?,
             ),
             None => (DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL),
         };
         let batch_rows = batch::prefill_rows().max(MAX_ROWS);
-        let mut alloc = |n| m.alloc(batch_rows * n * 2);
+        let alloc = |tag, n| raw(tag, batch_rows * n * 2);
         Ok(Self {
-            shares: alloc(a.qrank + 576)?,
-            qc: alloc(a.qrank)?,
-            kv: alloc(576)?,
-            q: alloc(a.heads * 256)?,
-            absorbed: alloc(a.heads * 576)?,
-            latent: alloc(a.heads * 512)?,
-            values: alloc(a.heads * 256)?,
-            gates: alloc(a.heads * 256)?,
-            partial: alloc(a.hidden)?,
-            key: alloc(128)?,
-            query: alloc(a.index.as_ref().map_or(1, |ix| ix.heads * 128))?,
-            hw: alloc(a.index.as_ref().map_or(1, |ix| ix.heads))?,
-            indices: m.alloc(tile_rows * INDEX_KEYS * 4)?,
-            softmax_parts: m.alloc(
+            shares: alloc("hy4_attn_shares", a.qrank + 576)?,
+            qc: alloc("hy4_attn_qc", a.qrank)?,
+            kv: alloc("hy4_attn_kv", 576)?,
+            q: alloc("hy4_attn_q", a.heads * 256)?,
+            absorbed: alloc("hy4_attn_absorbed", a.heads * 576)?,
+            latent: alloc("hy4_attn_latent", a.heads * 512)?,
+            values: alloc("hy4_attn_values", a.heads * 256)?,
+            gates: alloc("hy4_attn_gates", a.heads * 256)?,
+            partial: alloc("hy4_attn_partial", a.hidden)?,
+            key: alloc("hy4_attn_key", 128)?,
+            query: alloc(
+                "hy4_attn_query",
+                a.index.as_ref().map_or(1, |ix| ix.heads * 128),
+            )?,
+            hw: alloc("hy4_attn_hw", a.index.as_ref().map_or(1, |ix| ix.heads))?,
+            indices: raw("hy4_attn_indices", tile_rows * INDEX_KEYS * 4)?,
+            softmax_parts: raw(
+                "hy4_attn_softmax_parts",
                 tile_rows * a.heads * a.window.unwrap_or(INDEX_KEYS).div_ceil(128) * 514 * 4,
             )?,
             quant,
             scales,
             scores,
             max_groups,
-            _memory: m,
+            _marker: std::marker::PhantomData,
         })
     }
 }

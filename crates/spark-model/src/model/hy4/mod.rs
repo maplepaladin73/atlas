@@ -71,11 +71,11 @@ struct RequestOwner {
 }
 struct RequestLayer<'a> {
     attn: AttentionCache<'a, 'a>,
-    ffn: Hy4FfnScratch<'a>,
-    engram: Option<EngramScratch<'a>>,
 }
 struct RequestData<'a> {
     layers: Vec<RequestLayer<'a>>,
+    ffn: Hy4FfnScratch<'a>,
+    engram: Option<EngramScratch<'a>>,
     history: Vec<u32>,
     poisoned: bool,
     checkpoint: Option<speculation::Checkpoint<'a>>,
@@ -339,7 +339,7 @@ impl Runtime<'_> {
                 layers: self.layers.clone(),
             },
             |owner| {
-                let mut layers = Vec::new();
+                let mut layers = Vec::with_capacity(owner.layers.len());
                 for cell in &owner.layers {
                     let b = cell.borrow_dependent();
                     layers.push(RequestLayer {
@@ -348,13 +348,18 @@ impl Runtime<'_> {
                             owner.shared.max_seq,
                             owner.shared.page_size,
                         )?,
-                        ffn: Hy4FfnScratch::new(
-                            &b.ffn,
-                            crate::layers::hy4::batch::prefill_rows().min(s.max_seq),
-                        )?,
-                        engram: b.engram.as_ref().map(Hy4Engram::scratch).transpose()?,
                     });
                 }
+                let ffn = Hy4FfnScratch::from_layers(
+                    owner.layers.iter().map(|c| &c.borrow_dependent().ffn),
+                    crate::layers::hy4::batch::prefill_rows().min(s.max_seq),
+                )?;
+                let engram = owner
+                    .layers
+                    .iter()
+                    .find_map(|c| c.borrow_dependent().engram.as_ref())
+                    .map(Hy4Engram::scratch)
+                    .transpose()?;
                 Ok::<_, anyhow::Error>(RequestData {
                     draft: if self.drafter.is_some() {
                         Some(draft::State::new(
@@ -365,6 +370,8 @@ impl Runtime<'_> {
                         None
                     },
                     layers,
+                    ffn,
+                    engram,
                     history: Vec::new(),
                     poisoned: false,
                     checkpoint: None,

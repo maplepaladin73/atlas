@@ -193,3 +193,12 @@ fn batch_lane_uses_only_in_order_no_workspace_and_falls_back_cleanly() {
     .unwrap();
     assert_eq!(gpu.launch_count(), 2);
 }
+
+#[test]
+fn mla_mma_kernel_includes_partition_and_chunk_early_exits() {
+    let cuh = include_str!("../../../../../kernels/gb10/hy4-flash/nvfp4/hy4_mla_mma.cuh");
+    assert!(cuh.contains("if (first >= row_count)"));
+    assert!(cuh.contains("out[tid * splits * 514 + 512] = -INFINITY;"));
+    assert!(cuh.contains("out[tid * splits * 514 + 513] = 0.f;"));
+    assert!(cuh.contains("if (chunk == 1 && first + MLM_KCH >= row_count) break;"));
+}

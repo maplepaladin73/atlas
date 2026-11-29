@@ -21,7 +21,9 @@ impl Hy4Ffn<'_> {
     ) -> Result<()> {
         ensure!(!self.table.is_null(), "Hy4 FFN already released");
         ensure!(
-            scratch.signature == self.scratch_signature() && rows as usize <= scratch.capacity,
+            scratch.signature == self.scratch_signature()
+                && scratch.intermediate >= self.required_intermediate()?
+                && rows as usize <= scratch.capacity,
             "Hy4 scratch shape/capacity mismatch"
         );
         if rows == 0 {
