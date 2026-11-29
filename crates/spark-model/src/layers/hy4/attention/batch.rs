@@ -7,12 +7,14 @@ use anyhow::{Result, ensure};
 use spark_comm::CommBackend;
 use spark_runtime::{gpu::DevicePtr, kernel_args::KernelLaunch};
 
-const CAUSAL_ROWS: usize = 8;
-const INDEXED_TILE_ROWS: usize = 64; // DSA layers: non-circular paged cache
+pub(super) const CAUSAL_ROWS: usize = batch::VERIFY_TILE_ROWS;
+pub(super) const INDEXED_TILE_ROWS: usize = 64; // DSA layers: non-circular paged cache
 const INDEX_KEYS: usize = 2048;
 
-fn causal_rows(window: Option<usize>, slots: usize) -> usize {
-    window.map_or(INDEXED_TILE_ROWS, |w| (slots - (w - 1)).min(CAUSAL_ROWS))
+pub(super) fn causal_rows(window: Option<usize>, slots: usize) -> usize {
+    window.map_or(INDEXED_TILE_ROWS, |w| {
+        (slots - (w - 1)).min(batch::swa_tile_rows())
+    })
 }
 
 pub(super) struct BatchScratch<'a> {
@@ -40,7 +42,9 @@ impl<'a> BatchScratch<'a> {
     fn new(a: &Hy4Attention<'a>) -> Result<Self> {
         let mut m = Owned::new(a.memory.gpu);
         let max_groups = a.max_context.div_ceil(4);
-        let tile_rows = a.window.map_or(INDEXED_TILE_ROWS, |_| CAUSAL_ROWS);
+        let tile_rows = a.window.map_or(INDEXED_TILE_ROWS, |_| {
+            batch::swa_tile_rows().max(batch::SWA_TILE_ROWS)
+        });
         let (quant, scales, scores) = match &a.index {
             Some(ix) => (
                 m.alloc(tile_rows * ix.heads * 128)?,
@@ -49,7 +53,8 @@ impl<'a> BatchScratch<'a> {
             ),
             None => (DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL),
         };
-        let mut alloc = |n| m.alloc(MAX_ROWS * n * 2);
+        let batch_rows = batch::prefill_rows().max(MAX_ROWS);
+        let mut alloc = |n| m.alloc(batch_rows * n * 2);
         Ok(Self {
             shares: alloc(a.qrank + 576)?,
             qc: alloc(a.qrank)?,
@@ -145,7 +150,7 @@ impl AttentionCache<'_, '_> {
         stream: u64,
     ) -> Result<()> {
         ensure!(
-            positions.len() <= MAX_ROWS,
+            positions.len() <= batch::attn_batch_rows(),
             "Hy4 attention batch exceeds workspace"
         );
         let scratch = match self.batch.take() {
@@ -350,12 +355,12 @@ impl AttentionCache<'_, '_> {
                 .arg_u32(0)
                 .launch(stream)?;
             }
-            if a.index.is_some() {
+            if let Some(ix) = &a.index {
                 self.run_index_tile(
                     &positions[first..end],
-                    b.key,
-                    b.query,
-                    b.hw,
+                    b.key.offset(first * 128 * 2),
+                    b.query.offset(first * ix.heads * 128 * 2),
+                    b.hw.offset(first * ix.heads * 2),
                     b.quant,
                     b.scales,
                     b.scores,
@@ -477,24 +482,5 @@ impl AttentionCache<'_, '_> {
             comm.all_reduce_async(b.partial.0, rows * a.hidden * 2, stream)?;
         }
         a.batch_norm(b.partial, a.norm, output, a.hidden, rows, stream)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use atlas_core::hy4_reference::paged::PagedLayout;
-
-    #[test]
-    fn causal_tiles_keep_the_earliest_query_window_resident() {
-        for window in [1, 2, 3, 127, 512] {
-            for page in [1, 4, 16, 128] {
-                let capacity = PagedLayout::window_pages(window, page).unwrap() * page;
-                let rows = causal_rows(Some(window), capacity);
-                assert!((1..=CAUSAL_ROWS).contains(&rows));
-                assert!(window - 1 + rows <= capacity);
-            }
-        }
-        assert_eq!(causal_rows(None, 1), INDEXED_TILE_ROWS);
     }
 }

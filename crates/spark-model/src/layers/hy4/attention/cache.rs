@@ -63,7 +63,10 @@ impl<'layer, 'gpu> AttentionCache<'layer, 'gpu> {
             "Hy4 cache capacity/page size"
         );
         let pages = match layer.window {
-            Some(w) => PagedLayout::window_pages(w, page_size)?,
+            Some(w) => PagedLayout::window_pages(w, page_size)?.max(
+                (w - 1 + crate::layers::hy4::batch::swa_tile_rows().min(max_tokens))
+                    .div_ceil(page_size),
+            ),
             None => max_tokens.div_ceil(page_size),
         };
         let layout = PagedLayout {
