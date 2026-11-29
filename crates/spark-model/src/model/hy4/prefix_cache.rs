@@ -17,7 +17,8 @@ use std::sync::atomic::Ordering;
 
 pub(super) const PREFIX_SAVE: u32 = 10;
 pub(super) const PREFIX_RESTORE: u32 = 11;
-const MAX_PREFIX_SNAPSHOTS: usize = 2;
+pub(super) const PREFIX_TAIL_GRANULE: usize = 512;
+const MAX_PREFIX_SNAPSHOTS: usize = 4;
 
 pub(super) struct PrefixSnapshot<'a> {
     pub(super) caches: Vec<AttentionCache<'a, 'a>>,
@@ -57,12 +58,15 @@ impl Hy4Model {
 
 impl Runtime<'_> {
     /// Finds the longest cached snapshot in `self.prefix_cache` whose length
-    /// `s` is a non-zero multiple of `step`, strictly `< tokens.len()`, and
-    /// whose token history matches `tokens[..s]` exactly.
+    /// `s` is strictly `< tokens.len()`, matches `tokens[..s]` exactly, and
+    /// lands either on a full `step` chunk boundary or on a `512`-token tail
+    /// boundary inside the final `step` chunk of `tokens`.
     pub(super) fn match_prefix(&self, tokens: &[u32], step: usize) -> Option<(usize, usize)> {
         if step == 0 || tokens.len() <= step {
             return None;
         }
+        let granule = step.min(PREFIX_TAIL_GRANULE);
+        let last_chunk_start = ((tokens.len() - 1) / step) * step;
         let cache = self.prefix_cache.lock();
         cache
             .iter()
@@ -70,10 +74,9 @@ impl Runtime<'_> {
             .filter_map(|(idx, cell)| {
                 let snap = cell.borrow_dependent();
                 let s = snap.history.len();
-                (s >= step
-                    && s < tokens.len()
-                    && s.is_multiple_of(step)
-                    && tokens[..s] == snap.history[..])
+                let aligned =
+                    s.is_multiple_of(step) || (s >= last_chunk_start && s.is_multiple_of(granule));
+                (s >= step && s < tokens.len() && aligned && tokens[..s] == snap.history[..])
                     .then_some((idx, s))
             })
             .max_by_key(|&(_, s)| s)

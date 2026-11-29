@@ -8,11 +8,12 @@ use spark_comm::CommBackend;
 use spark_runtime::{gpu::DevicePtr, kernel_args::KernelLaunch};
 
 pub(super) const CAUSAL_ROWS: usize = batch::VERIFY_TILE_ROWS;
-pub(super) const INDEXED_TILE_ROWS: usize = 64; // DSA layers: non-circular paged cache
+#[cfg(test)]
+pub(super) const INDEXED_TILE_ROWS: usize = batch::DSA_TILE_ROWS; // DSA layers: non-circular paged cache
 const INDEX_KEYS: usize = 2048;
 
 pub(super) fn causal_rows(window: Option<usize>, slots: usize) -> usize {
-    window.map_or(INDEXED_TILE_ROWS, |w| {
+    window.map_or_else(batch::dsa_tile_rows, |w| {
         (slots - (w - 1)).min(batch::swa_tile_rows())
     })
 }
@@ -44,9 +45,10 @@ impl<'a> BatchScratch<'a> {
         let op = gpu.op_cache();
         let raw = |tag, bytes| op.scratch(gpu, tag, bytes);
         let max_groups = a.max_context.div_ceil(4);
-        let tile_rows = a.window.map_or(INDEXED_TILE_ROWS, |_| {
-            batch::swa_tile_rows().max(batch::SWA_TILE_ROWS)
-        });
+        let tile_rows = a.window.map_or_else(
+            || batch::dsa_tile_rows().max(MAX_ROWS),
+            |_| batch::swa_tile_rows().max(batch::SWA_TILE_ROWS),
+        );
         let (quant, scales, scores) = match &a.index {
             Some(ix) => (
                 raw("hy4_attn_quant", tile_rows * ix.heads * 128)?,

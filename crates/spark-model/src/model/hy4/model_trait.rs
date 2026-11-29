@@ -193,15 +193,14 @@ impl Model for Hy4Model {
         let s = self.borrow_owner();
         let r = self.borrow_dependent();
         let prefix_caching = r.prefix_caching.load(std::sync::atomic::Ordering::Relaxed);
+        let cap = r.prefill.capacity;
         let mut logits = DevicePtr::NULL;
-        for chunk in tokens[start..end].chunks(r.prefill.capacity) {
+        for chunk in tokens[start..end].chunks(cap) {
             let sub_start = seq.seq_len;
             let sub_end = sub_start + chunk.len();
             let sub_last = last && sub_end == end;
-            if prefix_caching && !sub_last {
-                if sub_start == 0
-                    && let Some((idx, restored)) = r.match_prefix(tokens, chunk.len())
-                {
+            if prefix_caching && sub_start == 0 && tokens.len() > cap {
+                if let Some((idx, restored)) = r.match_prefix(tokens, cap) {
                     let stream = self.eager_stream(stream)?;
                     self.send([
                         prefix_cache::PREFIX_RESTORE,
@@ -211,10 +210,46 @@ impl Model for Hy4Model {
                     ])?;
                     r.restore_prefix(seq.slot_idx, restored, idx, stream)?;
                 }
-                if r.restored_len(seq.slot_idx) >= sub_end {
-                    seq.tokens.extend_from_slice(chunk);
-                    seq.seq_len = sub_end;
-                    seq.cached_prefix_tokens = sub_end;
+            }
+            if prefix_caching && !sub_last && r.restored_len(seq.slot_idx) >= sub_end {
+                seq.tokens.extend_from_slice(chunk);
+                seq.seq_len = sub_end;
+                seq.cached_prefix_tokens = sub_end;
+                continue;
+            }
+            if prefix_caching && sub_last && tokens.len() > cap {
+                let g = prefix_cache::PREFIX_TAIL_GRANULE;
+                let tail_cut = ((end - 1) / g) * g;
+                if tail_cut > sub_start {
+                    let restored = r.restored_len(seq.slot_idx);
+                    if restored >= tail_cut {
+                        seq.tokens.extend_from_slice(&tokens[sub_start..tail_cut]);
+                        seq.seq_len = tail_cut;
+                        seq.cached_prefix_tokens = tail_cut;
+                    } else {
+                        if restored > sub_start {
+                            seq.tokens.extend_from_slice(&tokens[sub_start..restored]);
+                            seq.seq_len = restored;
+                            seq.cached_prefix_tokens = restored;
+                        }
+                        let batch_start = seq.seq_len;
+                        self.forward_rows(
+                            &tokens[batch_start..tail_cut],
+                            seq,
+                            super::batch::BATCH,
+                            stream,
+                        )?;
+                        let stream = self.eager_stream(stream)?;
+                        self.send([
+                            prefix_cache::PREFIX_SAVE,
+                            u32::try_from(seq.slot_idx)?,
+                            u32::try_from(tail_cut)?,
+                            0,
+                        ])?;
+                        r.save_prefix(s, seq.slot_idx, tail_cut, stream)?;
+                    }
+                    logits =
+                        self.forward_rows(&tokens[tail_cut..end], seq, super::batch::LAST, stream)?;
                     continue;
                 }
             }

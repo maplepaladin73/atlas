@@ -8,6 +8,7 @@ use spark_runtime::{
 
 pub const MAX_ROWS: usize = 256;
 pub const SWA_TILE_ROWS: usize = 64;
+pub const DSA_TILE_ROWS: usize = 64;
 pub const VERIFY_TILE_ROWS: usize = 8;
 
 /// Prefill chunk width: the wide workspace and the expert-FFN/attention/Engram
@@ -124,6 +125,21 @@ pub fn swa_tile_rows() -> usize {
             .filter(|&r| r > 0 && r <= prefill_rows().max(MAX_ROWS))
             .unwrap_or(SWA_TILE_ROWS),
         Err(_) => SWA_TILE_ROWS,
+    }
+}
+
+/// DSA indexed causal tile width (`ATLAS_HY4_DSA_TILE_ROWS`, default 64, up to `MAX_ROWS = 256`).
+pub fn dsa_tile_rows() -> usize {
+    if !packed_prefill() {
+        return DSA_TILE_ROWS;
+    }
+    match std::env::var("ATLAS_HY4_DSA_TILE_ROWS") {
+        Ok(v) => v
+            .parse::<usize>()
+            .ok()
+            .filter(|&r| r > 0 && r <= MAX_ROWS)
+            .unwrap_or(DSA_TILE_ROWS),
+        Err(_) => DSA_TILE_ROWS,
     }
 }
 
