@@ -546,3 +546,211 @@ extern "C" __global__ void hy4_mla_swa_r2_smem_mma(
         }
     }
 }
+
+// Fused single-launch DSA MLA MMA for count <= 512 (splits <= 4):
+// Loops over all (row_count + 63) / 64 chunks of 64 indexed keys in registers,
+// fuses the attention sink + normalization epilogue, and writes BF16 `out`
+// directly without writing/reading softmax_parts or launching hy4_mla_batch_merge.
+#define MLM_DSA_FUSED_OFF_ROWS 0
+#define MLM_DSA_FUSED_OFF_MAXD (MLM_DSA_FUSED_OFF_ROWS + 64 * 4)
+#define MLM_DSA_FUSED_OFF_S    (MLM_DSA_FUSED_OFF_MAXD + MLM_HEADS * 3 * 4)
+#define MLM_DSA_FUSED_OFF_PT   (MLM_DSA_FUSED_OFF_S + MLM_KCH * MLM_HEADS * 4)
+#define MLM_DSA_FUSED_OFF_Q    (MLM_DSA_FUSED_OFF_PT + MLM_HEADS * MLM_PP * 2)
+#define MLM_DSA_FUSED_OFF_K    (MLM_DSA_FUSED_OFF_Q + MLM_HEADS * MLM_KP * 2)
+#define MLM_DSA_FUSED_SMEM_BYTES (MLM_DSA_FUSED_OFF_K + MLM_KCH * MLM_KP * 2)
+
+extern "C" __global__ void hy4_mla_dsa_fused_mma(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ cache,
+    const unsigned* __restrict__ table,
+    const int* __restrict__ indices,
+    const float* __restrict__ sink,
+    __nv_bfloat16* __restrict__ out,
+    unsigned position,
+    unsigned page_size,
+    unsigned heads,
+    unsigned index_stride) {
+    extern __shared__ unsigned char smem[];
+    int* srows = (int*)(smem + MLM_DSA_FUSED_OFF_ROWS);
+    float* sMaxD = (float*)(smem + MLM_DSA_FUSED_OFF_MAXD);
+    float* sS = (float*)(smem + MLM_DSA_FUSED_OFF_S);
+    __nv_bfloat16* sPt = (__nv_bfloat16*)(smem + MLM_DSA_FUSED_OFF_PT);
+    __nv_bfloat16* sQ = (__nv_bfloat16*)(smem + MLM_DSA_FUSED_OFF_Q);
+    __nv_bfloat16* sK = (__nv_bfloat16*)(smem + MLM_DSA_FUSED_OFF_K);
+
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31;
+    const unsigned row = blockIdx.y;
+    const unsigned h0 = blockIdx.z * MLM_HEADS;
+    const unsigned hn = min(MLM_HEADS, heads > h0 ? heads - h0 : 0);
+    if (hn == 0) return;
+
+    const unsigned gid = lane >> 2;
+    const unsigned t4 = lane & 3;
+    const unsigned pos = position + row;
+    const unsigned row_count = min(pos / 4, index_stride / 4 - 1) * 4 + pos % 4 + 1;
+    const unsigned num_chunks = (row_count + MLM_KCH - 1) / MLM_KCH;
+    const int* row_idx = indices + (size_t)row * index_stride;
+
+    const __nv_bfloat16* qbase = q + ((size_t)row * heads + h0) * 576;
+    for (unsigned i = tid; i < MLM_HEADS * (MLM_SCORE_DIMS / 8); i += blockDim.x) {
+        unsigned h = i / (MLM_SCORE_DIMS / 8);
+        unsigned seg = i % (MLM_SCORE_DIMS / 8);
+        mlm_cp16(sQ + h * MLM_KP + seg * 8,
+                 h < hn ? qbase + h * 576 + seg * 8 : qbase,
+                 h < hn);
+    }
+    if (tid < MLM_HEADS) {
+        sMaxD[tid * 3] = -INFINITY;
+        sMaxD[tid * 3 + 1] = 0.f;
+        sMaxD[tid * 3 + 2] = 0.f;
+    }
+    mlm_commit();
+    mlm_wait0();
+    __syncthreads();
+
+    float acc[8][4];
+    memset(acc, 0, sizeof(acc));
+
+    const unsigned mt = warp & 3;
+    const unsigned ht = warp >> 2;
+    const unsigned n0 = warp * 64;
+    const unsigned ar = (lane & 7) + ((lane >> 3) & 1) * 8;
+    const unsigned ac4 = (lane >> 4) * 8;
+    const unsigned br = lane & 7;
+    const unsigned bc2 = ((lane >> 3) & 1) * 8;
+
+    for (unsigned chunk = 0; chunk < num_chunks; ++chunk) {
+        const unsigned chunk_base = chunk * MLM_KCH;
+        if (tid < MLM_KCH) {
+            unsigned at = chunk_base + tid;
+            int logical = at < row_count ? row_idx[at] : -1;
+            bool valid = logical >= 0 && (unsigned)logical <= pos;
+            int phys = -1;
+            if (valid) {
+                unsigned page = (unsigned)logical / page_size;
+                phys = (int)(table[page] * page_size + (unsigned)logical % page_size);
+            }
+            srows[tid] = phys;
+        }
+        __syncthreads();
+
+        for (unsigned i = tid; i < MLM_KCH * (MLM_SCORE_DIMS / 8); i += blockDim.x) {
+            unsigned k = i / (MLM_SCORE_DIMS / 8);
+            unsigned seg = i % (MLM_SCORE_DIMS / 8);
+            int phys = srows[k];
+            mlm_cp16(sK + k * MLM_KP + seg * 8,
+                     phys >= 0 ? cache + (size_t)phys * 576 + seg * 8 : cache,
+                     phys >= 0);
+        }
+        mlm_commit();
+        mlm_wait0();
+        __syncthreads();
+
+        {
+            float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+            for (unsigned ks = 0; ks < MLM_SCORE_DIMS; ks += 16) {
+                unsigned a0, a1, a2, a3, b0, b1;
+                mlm_ldx4(a0, a1, a2, a3, sK + (mt * 16 + ar) * MLM_KP + ks + ac4);
+                mlm_ldx2(b0, b1, sQ + (ht * 8 + br) * MLM_KP + ks + bc2);
+                mlm_mma(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
+            }
+            unsigned head_base = ht * 8;
+            int k0 = srows[mt * 16 + gid], k1 = srows[mt * 16 + gid + 8];
+            float neg = -INFINITY;
+            sS[(mt * 16 + gid) * MLM_HEADS + head_base + t4 * 2] =
+                (k0 >= 0 && head_base + t4 * 2 < hn) ? c0 * 0.0625f : neg;
+            sS[(mt * 16 + gid) * MLM_HEADS + head_base + t4 * 2 + 1] =
+                (k0 >= 0 && head_base + t4 * 2 + 1 < hn) ? c1 * 0.0625f : neg;
+            sS[(mt * 16 + gid + 8) * MLM_HEADS + head_base + t4 * 2] =
+                (k1 >= 0 && head_base + t4 * 2 < hn) ? c2 * 0.0625f : neg;
+            sS[(mt * 16 + gid + 8) * MLM_HEADS + head_base + t4 * 2 + 1] =
+                (k1 >= 0 && head_base + t4 * 2 + 1 < hn) ? c3 * 0.0625f : neg;
+        }
+        __syncthreads();
+
+        {
+            unsigned h = warp * 2 + (lane >> 4);
+            unsigned kc = lane & 15;
+            float sc[4];
+            float mx = -INFINITY;
+            bool hv = h < hn;
+            for (unsigned j = 0; j < 4; ++j) {
+                sc[j] = hv ? sS[(kc * 4 + j) * MLM_HEADS + h] : -INFINITY;
+                mx = fmaxf(mx, sc[j]);
+            }
+            for (unsigned s = 1; s < 16; s <<= 1)
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, s));
+            float mold = (chunk == 0 || !hv) ? -INFINITY : sMaxD[h * 3];
+            float mnew = fmaxf(mold, mx);
+            float den = 0.f;
+            for (unsigned j = 0; j < 4; ++j) {
+                float e = (sc[j] == -INFINITY || mnew == -INFINITY) ? 0.f : __expf(sc[j] - mnew);
+                sc[j] = e;
+                den += e;
+            }
+            for (unsigned s = 1; s < 16; s <<= 1)
+                den += __shfl_xor_sync(0xffffffffu, den, s);
+            float scale = (mold == -INFINITY || mnew == -INFINITY) ? 0.f : __expf(mold - mnew);
+            if (hv) {
+                for (unsigned j = 0; j < 4; ++j)
+                    sPt[h * MLM_PP + kc * 4 + j] = __float2bfloat16_rn(sc[j]);
+                if (kc == 0) {
+                    sMaxD[h * 3] = mnew;
+                    sMaxD[h * 3 + 1] = (chunk == 0 ? 0.f : sMaxD[h * 3 + 1] * scale) + den;
+                    sMaxD[h * 3 + 2] = scale;
+                }
+            }
+        }
+        __syncthreads();
+
+        {
+            float s0 = sMaxD[gid * 3 + 2];
+            float s1 = sMaxD[(gid + 8) * 3 + 2];
+            for (unsigned nt = 0; nt < 8; ++nt) {
+                acc[nt][0] *= s0; acc[nt][1] *= s0;
+                acc[nt][2] *= s1; acc[nt][3] *= s1;
+            }
+            for (unsigned ks = 0; ks < MLM_KCH; ks += 16) {
+                unsigned a0, a1, a2, a3;
+                mlm_ldx4(a0, a1, a2, a3, sPt + ar * MLM_PP + ks + ac4);
+                for (unsigned nt = 0; nt < 8; ++nt) {
+                    unsigned b0, b1;
+                    unsigned kr = ks + (lane & 15);
+                    unsigned nc = n0 + nt * 8 + (lane >> 4) * 8;
+                    mlm_ldx2t(b0, b1, sK + kr * MLM_KP + nc);
+                    mlm_mma(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
+                            a0, a1, a2, a3, b0, b1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid < hn) {
+        float m = sMaxD[tid * 3];
+        float d = sMaxD[tid * 3 + 1];
+        float sk = sink[h0 + tid];
+        float mx = fmaxf(m, sk);
+        float scale = (m == -INFINITY) ? 0.f : __expf(m - mx);
+        float denom = d * scale + __expf(sk - mx);
+        sMaxD[tid * 3 + 2] = (denom > 0.f) ? (scale / denom) : 0.f;
+    }
+    __syncthreads();
+
+    __nv_bfloat16* row_out = out + ((size_t)row * heads + h0) * 512;
+    float inv0 = sMaxD[gid * 3 + 2];
+    float inv1 = sMaxD[(gid + 8) * 3 + 2];
+    for (unsigned nt = 0; nt < 8; ++nt) {
+        unsigned ncol = n0 + nt * 8 + t4 * 2;
+        if (gid < hn) {
+            row_out[gid * 512 + ncol]     = __float2bfloat16_rn(acc[nt][0] * inv0);
+            row_out[gid * 512 + ncol + 1] = __float2bfloat16_rn(acc[nt][1] * inv0);
+        }
+        if (gid + 8 < hn) {
+            row_out[(gid + 8) * 512 + ncol]     = __float2bfloat16_rn(acc[nt][2] * inv1);
+            row_out[(gid + 8) * 512 + ncol + 1] = __float2bfloat16_rn(acc[nt][3] * inv1);
+        }
+    }
+}

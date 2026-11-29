@@ -220,6 +220,32 @@ impl AttentionCache<'_, '_> {
             .arg_u32(a.heads as u32)
             .launch(stream);
         }
+        if mla_mma
+            && a.window.is_none()
+            && a.heads >= 16
+            && count <= 512
+            && crate::layers::hy4::batch::mla_dsa_fused()
+        {
+            return KernelLaunch::new(
+                gpu,
+                gpu.op_cache()
+                    .kernel(gpu, "hy4_mla", "hy4_mla_dsa_fused_mma")?,
+            )
+            .grid([1, rows as u32, a.heads.div_ceil(16) as u32])
+            .block([256, 1, 1])
+            .shared_mem(100288)
+            .arg_ptr(absorbed)
+            .arg_ptr(self.latent)
+            .arg_ptr(self.table)
+            .arg_ptr(indices)
+            .arg_ptr(a.sink)
+            .arg_ptr(latent_out)
+            .arg_u32(start_position as u32)
+            .arg_u32(self.layout.page_size as u32)
+            .arg_u32(a.heads as u32)
+            .arg_u32(INDEX_KEYS as u32)
+            .launch(stream);
+        }
         let (mla_kernel, mla_grid, mla_smem) = if mla_mma {
             (
                 "hy4_mla_batch_partial_mma",
