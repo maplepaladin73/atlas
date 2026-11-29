@@ -7,7 +7,7 @@ use spark_runtime::{
 };
 
 pub const MAX_ROWS: usize = 256;
-pub const SWA_TILE_ROWS: usize = 64;
+pub const SWA_TILE_ROWS: usize = 256;
 pub const DSA_TILE_ROWS: usize = 64;
 pub const VERIFY_TILE_ROWS: usize = 8;
 
