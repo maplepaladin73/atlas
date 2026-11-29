@@ -7,10 +7,12 @@ use spark_runtime::{
 };
 
 pub const MAX_ROWS: usize = 256;
-/// Prefill chunk width: the wide workspace and the expert-FFN batch gate.
-/// The expert FFN streams its weights once per chunk, so wider chunks cut
-/// per-token weight traffic; attention and Engram still process each chunk
-/// in MAX_ROWS slices, and VERIFY keeps using the MAX_ROWS-wide workspace.
+pub const SWA_TILE_ROWS: usize = 64;
+pub const VERIFY_TILE_ROWS: usize = 8;
+
+/// Prefill chunk width: the wide workspace and the expert-FFN/attention/Engram
+/// batch gate. Weights and collectives run once per chunk instead of per
+/// MAX_ROWS slice, while VERIFY keeps using the MAX_ROWS-wide workspace.
 /// ATLAS_HY4_PREFILL_ROWS overrides the width at startup (default 1024) so
 /// chunk-width sweeps do not need a rebuild per width.
 pub fn prefill_rows() -> usize {
@@ -82,6 +84,47 @@ pub(crate) fn router_mma_from_env(v: Option<&str>) -> bool {
 pub(crate) fn router_mma() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| router_mma_from_env(std::env::var("ATLAS_HY4_ROUTER_MMA").ok().as_deref()))
+}
+
+/// Packed-context prefill gate (`ATLAS_HY4_PACKED_PREFILL`, default enabled).
+/// Setting `ATLAS_HY4_PACKED_PREFILL=0` restores legacy 256-row attention
+/// sub-chunking and 8-row SWA causal tiles for A/B comparisons.
+pub fn packed_prefill() -> bool {
+    std::env::var("ATLAS_HY4_PACKED_PREFILL").ok().as_deref() != Some("0")
+}
+
+/// Maximum rows processed in a single `AttentionCache::forward_batch` call.
+pub fn attn_batch_rows() -> usize {
+    if packed_prefill() {
+        prefill_rows().max(MAX_ROWS)
+    } else {
+        MAX_ROWS
+    }
+}
+
+/// Attention chunk width for `AttentionCache::forward`: full `prefill_rows()`
+/// during prefill, or `MAX_ROWS` while speculative prefix capture is active.
+pub fn attn_chunk_rows(prefix_capturing: bool) -> usize {
+    if prefix_capturing {
+        MAX_ROWS
+    } else {
+        attn_batch_rows()
+    }
+}
+
+/// SWA causal tile width (`ATLAS_HY4_SWA_TILE_ROWS`, default 64).
+pub fn swa_tile_rows() -> usize {
+    if !packed_prefill() {
+        return VERIFY_TILE_ROWS;
+    }
+    match std::env::var("ATLAS_HY4_SWA_TILE_ROWS") {
+        Ok(v) => v
+            .parse::<usize>()
+            .ok()
+            .filter(|&r| r > 0 && r <= prefill_rows().max(MAX_ROWS))
+            .unwrap_or(SWA_TILE_ROWS),
+        Err(_) => SWA_TILE_ROWS,
+    }
 }
 
 pub(crate) fn gemm(

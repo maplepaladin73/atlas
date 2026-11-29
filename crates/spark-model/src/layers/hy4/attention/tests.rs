@@ -399,3 +399,76 @@ fn empty_and_malformed_batches_do_not_advance_or_launch_and_oom_cleans_partial_a
     assert!(AttentionCache::new(&a, 8, 0).is_err());
     assert!(Hy4Attention::load(&WeightStore::empty(), 0, &c, &gpu).is_err());
 }
+
+#[test]
+fn causal_tiles_keep_the_earliest_query_window_resident() {
+    use super::batch::{INDEXED_TILE_ROWS, causal_rows};
+    use atlas_core::hy4_reference::paged::PagedLayout;
+
+    let cap = crate::layers::hy4::batch::swa_tile_rows();
+    for window in [1, 2, 3, 127, 512] {
+        for page in [1, 4, 16, 64, 128] {
+            let pages = PagedLayout::window_pages(window, page)
+                .unwrap()
+                .max((window - 1 + cap).div_ceil(page));
+            let capacity = pages * page;
+            let rows = causal_rows(Some(window), capacity);
+            assert_eq!(rows, cap);
+            assert!(window - 1 + rows <= capacity);
+        }
+    }
+    assert_eq!(causal_rows(None, 1), INDEXED_TILE_ROWS);
+}
+
+#[test]
+fn packed_prefill_runs_single_batch_projection_and_64_row_swa_tiles() {
+    let gpu = MockGpuBackend::new();
+    let c = config(0, 2);
+    let store = store(&gpu, &c, 2);
+    let a = Hy4Attention::load(&store, 2, &c, &gpu).unwrap();
+    let mut cache = AttentionCache::new(&a, 1024, 16).unwrap();
+    assert_eq!(cache.layout.table.len(), 36);
+    let comm = Comm {
+        gpu: &gpu,
+        rank: 0,
+        calls: Mutex::new(vec![]),
+        exchanges: Mutex::new(vec![]),
+    };
+    let positions: Vec<_> = (0..512).map(|p| [p as i64; 3]).collect();
+    cache
+        .forward(DevicePtr(1), DevicePtr(2), &positions, Some(&comm), 17)
+        .unwrap();
+    // 512 rows <= prefill_rows() (1024): 1 pair_exchange + 1 all_reduce, and
+    // 512 / 64 = 8 SWA causal tiles (11 outer launches + 8 * 5 tile launches = 51).
+    assert_eq!(comm.exchanges.lock().unwrap().len(), 1);
+    assert_eq!(comm.calls.lock().unwrap().len(), 1);
+    assert_eq!(gpu.launch_count(), 11 + 8 * 5);
+    assert_eq!(cache.committed_len(), 512);
+    // Speculative VERIFY prefix capture keeps 8-row SWA causal tiles:
+    // 16 rows under prefix capture -> 2 tiles of 8 (11 + 2 * 5 = 21 launches).
+    let before = gpu.launch_count();
+    cache.begin_prefix(16, 17).unwrap();
+    let verify_pos: Vec<_> = (512..528).map(|p| [p as i64; 3]).collect();
+    cache
+        .forward(DevicePtr(1), DevicePtr(2), &verify_pos, Some(&comm), 17)
+        .unwrap();
+    assert_eq!(gpu.launch_count() - before, 11 + 2 * 5);
+    assert_eq!(cache.committed_len(), 528);
+}
+
+#[test]
+fn multi_tile_dsa_prefill_offsets_key_query_and_head_weights_per_tile() {
+    let gpu = MockGpuBackend::new();
+    let c = config(0, 1);
+    let store = store(&gpu, &c, 0);
+    let a = Hy4Attention::load(&store, 0, &c, &gpu).unwrap();
+    let mut cache = AttentionCache::new(&a, 512, 64).unwrap();
+    let positions: Vec<_> = (0..128).map(|p| [p as i64; 3]).collect();
+    cache
+        .forward(DevicePtr(1), DevicePtr(2), &positions, None, 11)
+        .unwrap();
+    assert_eq!(cache.committed_len(), 128);
+    // 128 rows on DSA = 2 causal tiles of 64 rows:
+    // 13 outer launches (TP=1) + 2 tiles * 11 launches/tile = 35 launches.
+    assert_eq!(gpu.launch_count(), 13 + 2 * 11);
+}
