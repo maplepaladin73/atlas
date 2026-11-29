@@ -159,6 +159,13 @@ impl Model for Hy4Model {
     fn prefill(&self, tokens: &[u32], seq: &mut SequenceState, stream: u64) -> Result<DevicePtr> {
         self.prefill_chunk(tokens, seq, 0, tokens.len(), true, stream)
     }
+    fn align_prefill_chunk(&self, offset: usize, len: usize, total: usize) -> usize {
+        let cap = self.borrow_dependent().prefill.capacity;
+        if cap == 0 || offset + len >= total || len <= cap {
+            return len;
+        }
+        (len / cap) * cap
+    }
     fn prefill_chunk(
         &self,
         tokens: &[u32],
@@ -183,14 +190,85 @@ impl Model for Hy4Model {
         if start == 0 {
             self.maybe_verify_benchmark(tokens, seq, stream)?;
         }
+        let s = self.borrow_owner();
+        let r = self.borrow_dependent();
+        let prefix_caching = r.prefix_caching.load(std::sync::atomic::Ordering::Relaxed);
+        let cap = r.prefill.capacity;
         let mut logits = DevicePtr::NULL;
-        for chunk in tokens[start..end].chunks(self.borrow_dependent().prefill.capacity) {
-            let mode = if last && seq.seq_len + chunk.len() == end {
+        for chunk in tokens[start..end].chunks(cap) {
+            let sub_start = seq.seq_len;
+            let sub_end = sub_start + chunk.len();
+            let sub_last = last && sub_end == end;
+            if prefix_caching && sub_start == 0 && tokens.len() > cap {
+                if let Some((idx, restored)) = r.match_prefix(tokens, cap) {
+                    let stream = self.eager_stream(stream)?;
+                    self.send([
+                        prefix_cache::PREFIX_RESTORE,
+                        u32::try_from(seq.slot_idx)?,
+                        u32::try_from(restored)?,
+                        u32::try_from(idx)?,
+                    ])?;
+                    r.restore_prefix(seq.slot_idx, restored, idx, stream)?;
+                }
+            }
+            if prefix_caching && !sub_last && r.restored_len(seq.slot_idx) >= sub_end {
+                seq.tokens.extend_from_slice(chunk);
+                seq.seq_len = sub_end;
+                seq.cached_prefix_tokens = sub_end;
+                continue;
+            }
+            if prefix_caching && sub_last && tokens.len() > cap {
+                let g = prefix_cache::PREFIX_TAIL_GRANULE;
+                let tail_cut = ((end - 1) / g) * g;
+                if tail_cut > sub_start {
+                    let restored = r.restored_len(seq.slot_idx);
+                    if restored >= tail_cut {
+                        seq.tokens.extend_from_slice(&tokens[sub_start..tail_cut]);
+                        seq.seq_len = tail_cut;
+                        seq.cached_prefix_tokens = tail_cut;
+                    } else {
+                        if restored > sub_start {
+                            seq.tokens.extend_from_slice(&tokens[sub_start..restored]);
+                            seq.seq_len = restored;
+                            seq.cached_prefix_tokens = restored;
+                        }
+                        let batch_start = seq.seq_len;
+                        self.forward_rows(
+                            &tokens[batch_start..tail_cut],
+                            seq,
+                            super::batch::BATCH,
+                            stream,
+                        )?;
+                        let stream = self.eager_stream(stream)?;
+                        self.send([
+                            prefix_cache::PREFIX_SAVE,
+                            u32::try_from(seq.slot_idx)?,
+                            u32::try_from(tail_cut)?,
+                            0,
+                        ])?;
+                        r.save_prefix(s, seq.slot_idx, tail_cut, stream)?;
+                    }
+                    logits =
+                        self.forward_rows(&tokens[tail_cut..end], seq, super::batch::LAST, stream)?;
+                    continue;
+                }
+            }
+            let mode = if sub_last {
                 super::batch::LAST
             } else {
                 super::batch::BATCH
             };
             logits = self.forward_rows(chunk, seq, mode, stream)?;
+            if prefix_caching && !sub_last && sub_end + chunk.len() >= tokens.len() {
+                let stream = self.eager_stream(stream)?;
+                self.send([
+                    prefix_cache::PREFIX_SAVE,
+                    u32::try_from(seq.slot_idx)?,
+                    u32::try_from(sub_end)?,
+                    0,
+                ])?;
+                r.save_prefix(s, seq.slot_idx, sub_end, stream)?;
+            }
         }
         seq.prompt_len = tokens.len();
         Ok(if last { logits } else { DevicePtr::NULL })

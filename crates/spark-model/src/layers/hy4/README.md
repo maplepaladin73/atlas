@@ -101,6 +101,31 @@ and synchronization but excluding argmax. Request caches are recreated
 outside timing and restored empty before the real prefill. The environment
 variable is startup-latched and off by default; disable it for normal serving.
 
+## Environment variable registry (`ATLAS_HY4_*`)
+
+All `ATLAS_HY4_*` knobs, their resting default, the PR that validated them on
+two-Spark GB10 TP=2/EP=2, and their graduation/expiry status:
+
+| Environment Variable | Default | Validated In | Default-Flip / Expiry Decision |
+| :--- | :--- | :--- | :--- |
+| `ATLAS_HY4_CUBLASLT` | `ON` (`!= "0"`) | PR #326 / #327 | Graduated default `ON` (split-K-free workspace-free cuBLASLt BF16 projection lane); keep `=0` kill-switch for kernel-only bisection. |
+| `ATLAS_HY4_PROJ_GEMM_MIN_ROWS` | `16` (`0` -> `u32::MAX`) | PR #327 | Pinned at `16` so decode/verify (`rows <= 9`) stays on native HY4 kernels while prefill (`rows >= 16`) takes cuBLASLt. |
+| `ATLAS_HY4_LINEAR_MMA` | `ON` (`!= "0"`) | PR #328 | Graduated default `ON` (tensor-core BF16/FP8 batch linear for `rows >= 32, K % 32 == 0`); `=0` restores scalar `hy4_batch_linear`. |
+| `ATLAS_HY4_EXPERT_MMA` | `ON` (`!= "0"`) | PR #328 | Graduated default `ON` (native-FP4 `mxf4nvf4` tensor-core expert FFN for `rows >= 32`); `=0` restores `hy4_batch_expert`. |
+| `ATLAS_HY4_MLA_MMA` | `ON` (`!= "0"`) | PR #328 | Graduated default `ON` (`hy4_mla_batch_partial_mma`, `heads <= 32`, guarded off `< 32`-row verify batches when expert MMA is active); `=0` restores `hy4_mla_batch_partial`. |
+| `ATLAS_HY4_ROUTER_MMA` | `OFF` (`== "1"`) | PR #328 | Permanently `OFF` by default: BF16 MMA FP32 accumulation order can flip top-k expert ties on near-equal router logits (P1 #5). |
+| `ATLAS_HY4_PREFILL_ROWS` | `4096` (`[256, 8192]`, `% 64 == 0`) | PR #325 / P1-4 | Graduated default `4096` (matching Ling #147); override retained for chunk-width sweeps without rebuild. |
+| `ATLAS_HY4_PACKED_PREFILL` | `ON` (`!= "0"`) | PR #325 | Graduated default `ON` (full-chunk attention prefill + 64-row SWA causal tiles); `=0` restores legacy 256-row sub-chunking and 8-row SWA tiles. |
+| `ATLAS_HY4_SWA_TILE_ROWS` | `64` | PR #325 | Pinned at `64` when `ATLAS_HY4_PACKED_PREFILL` is enabled; override retained for SWA tile sweeps. |
+| `ATLAS_HY4_ENGRAM_NVMAP` | `ON` (`!= "0"`) | PR #324 | Graduated default `ON` (host-page-cache `mmap` + `cudaHostRegister` zero-HBM Engram tables freeing ~16.6 GiB/rank); `=0` restores device-resident BF16 slices. |
+| `ATLAS_HY4_ENGRAM_NVMAP_WILLNEED_MB` | `0` (`OFF`) | PR #324 | Optional startup `madvise(MADV_WILLNEED)` prefetch budget in MiB per Engram table. |
+| `ATLAS_HY4_ENGRAM_ROW_CACHE` | `OFF` (`== "1"`) | PR #324 | Kept `OFF` by default while `ATLAS_HY4_ENGRAM_NVMAP=ON` is active (enabling both is a startup error). |
+| `ATLAS_HY4_ENGRAM_ROW_CACHE_SLOTS` | `4096` (`[64, 65536]`, pow2) | PR #324 | Companion slot-count tuning knob when `ATLAS_HY4_ENGRAM_ROW_CACHE=1`. |
+| `ATLAS_HY4_ENGRAM_ROW_CACHE_VERIFY` | `OFF` (`== "1"`) | PR #324 | Diagnostic-only parity check comparing device row-cache output against legacy gather. |
+| `ATLAS_HY4_PREFIX_CACHE` | Follows `--enable-prefix-caching` | P2 #7 | Enabled when `--enable-prefix-caching` is active (or `=1`); `=0` kill-switch disables chunk-aligned prefix snapshot reuse. |
+| `ATLAS_HY4_TIMING` | `OFF` (`== "1"` / `"true"`) | PR #323 | Observability-only per-phase CUDA-event timing breakdown. |
+| `ATLAS_HY4_VERIFY_BENCH` | `OFF` (`== "1"`) | PR #322 | Benchmark-only startup N=1/2/4/6 `decode_verify` harness on first prefill. |
+
 ## Verification boundary
 
 CPU tests cover arithmetic, extreme/tied routing, clamp asymmetry, shape

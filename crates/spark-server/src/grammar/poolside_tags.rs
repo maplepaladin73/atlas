@@ -11,6 +11,16 @@ pub struct PoolsideTags {
     /// The block wrapping a turn's calls (`<ENVELOPE>…</ENVELOPE>`), which a
     /// forced call emits around itself.
     pub envelope: Option<&'static str>,
+    /// Whether `<{call}>` and `<{key}>` are dedicated atomic tokens in the
+    /// model tokenizer (as in HY4's `<tool_call:opensource>` /
+    /// `<arg_key:opensource>`, token 120040). When true, automatic-mode
+    /// `triggered_tags` must trigger on the shared `<{call}>` opener rather
+    /// than `<{call}>{name}<`: a trigger ending in `<` stays inside
+    /// `TagDispatch` until that trailing `<` is matched, which consumes the
+    /// opening `<` of `<arg_key:opensource>` at the `TagDispatch` → tag-body
+    /// boundary and causes xgrammar to reject the atomic `<arg_key:opensource>`
+    /// token (collapsing to byte-prefix tokens `a`, `ar`, `arg`).
+    pub atomic_call_marker: bool,
 }
 
 pub const POOLSIDE_V1_TAGS: PoolsideTags = PoolsideTags {
@@ -18,6 +28,7 @@ pub const POOLSIDE_V1_TAGS: PoolsideTags = PoolsideTags {
     key: "arg_key",
     value: "arg_value",
     envelope: None,
+    atomic_call_marker: false,
 };
 
 pub const HY4_TAGS: PoolsideTags = PoolsideTags {
@@ -25,6 +36,7 @@ pub const HY4_TAGS: PoolsideTags = PoolsideTags {
     key: "arg_key:opensource",
     value: "arg_value:opensource",
     envelope: Some("tool_calls:opensource"),
+    atomic_call_marker: true,
 };
 
 impl PoolsideTags {

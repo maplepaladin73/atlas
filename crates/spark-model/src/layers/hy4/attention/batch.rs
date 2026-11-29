@@ -1,22 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{AttentionCache, Hy4Attention, memory::Owned};
+use super::{AttentionCache, Hy4Attention};
 use crate::layers::hy4::batch::{self, MAX_ROWS};
 use crate::layers::hy4::timing;
 use anyhow::{Result, ensure};
 use spark_comm::CommBackend;
 use spark_runtime::{gpu::DevicePtr, kernel_args::KernelLaunch};
 
-const CAUSAL_ROWS: usize = 8;
-const INDEXED_TILE_ROWS: usize = 64; // DSA layers: non-circular paged cache
+pub(super) const CAUSAL_ROWS: usize = batch::VERIFY_TILE_ROWS;
+#[cfg(test)]
+pub(super) const INDEXED_TILE_ROWS: usize = batch::DSA_TILE_ROWS; // DSA layers: non-circular paged cache
 const INDEX_KEYS: usize = 2048;
 
-fn causal_rows(window: Option<usize>, slots: usize) -> usize {
-    window.map_or(INDEXED_TILE_ROWS, |w| (slots - (w - 1)).min(CAUSAL_ROWS))
+pub(super) fn causal_rows(window: Option<usize>, slots: usize) -> usize {
+    window.map_or_else(batch::dsa_tile_rows, |w| {
+        (slots - (w - 1)).min(batch::swa_tile_rows())
+    })
 }
 
 pub(super) struct BatchScratch<'a> {
-    _memory: Owned<'a>,
+    _marker: std::marker::PhantomData<&'a ()>,
     shares: DevicePtr,
     qc: DevicePtr,
     kv: DevicePtr,
@@ -38,40 +41,50 @@ pub(super) struct BatchScratch<'a> {
 }
 impl<'a> BatchScratch<'a> {
     fn new(a: &Hy4Attention<'a>) -> Result<Self> {
-        let mut m = Owned::new(a.memory.gpu);
+        let gpu = a.memory.gpu;
+        let op = gpu.op_cache();
+        let raw = |tag, bytes| op.scratch(gpu, tag, bytes);
         let max_groups = a.max_context.div_ceil(4);
-        let tile_rows = a.window.map_or(INDEXED_TILE_ROWS, |_| CAUSAL_ROWS);
+        let tile_rows = a.window.map_or_else(
+            || batch::dsa_tile_rows().max(MAX_ROWS),
+            |_| batch::swa_tile_rows().max(batch::SWA_TILE_ROWS),
+        );
         let (quant, scales, scores) = match &a.index {
             Some(ix) => (
-                m.alloc(tile_rows * ix.heads * 128)?,
-                m.alloc(tile_rows * ix.heads * 4)?,
-                m.alloc(tile_rows * max_groups * 4)?,
+                raw("hy4_attn_quant", tile_rows * ix.heads * 128)?,
+                raw("hy4_attn_scales", tile_rows * ix.heads * 4)?,
+                raw("hy4_attn_scores", tile_rows * max_groups * 4)?,
             ),
             None => (DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL),
         };
-        let mut alloc = |n| m.alloc(MAX_ROWS * n * 2);
+        let batch_rows = batch::prefill_rows().max(MAX_ROWS);
+        let alloc = |tag, n| raw(tag, batch_rows * n * 2);
         Ok(Self {
-            shares: alloc(a.qrank + 576)?,
-            qc: alloc(a.qrank)?,
-            kv: alloc(576)?,
-            q: alloc(a.heads * 256)?,
-            absorbed: alloc(a.heads * 576)?,
-            latent: alloc(a.heads * 512)?,
-            values: alloc(a.heads * 256)?,
-            gates: alloc(a.heads * 256)?,
-            partial: alloc(a.hidden)?,
-            key: alloc(128)?,
-            query: alloc(a.index.as_ref().map_or(1, |ix| ix.heads * 128))?,
-            hw: alloc(a.index.as_ref().map_or(1, |ix| ix.heads))?,
-            indices: m.alloc(tile_rows * INDEX_KEYS * 4)?,
-            softmax_parts: m.alloc(
+            shares: alloc("hy4_attn_shares", a.qrank + 576)?,
+            qc: alloc("hy4_attn_qc", a.qrank)?,
+            kv: alloc("hy4_attn_kv", 576)?,
+            q: alloc("hy4_attn_q", a.heads * 256)?,
+            absorbed: alloc("hy4_attn_absorbed", a.heads * 576)?,
+            latent: alloc("hy4_attn_latent", a.heads * 512)?,
+            values: alloc("hy4_attn_values", a.heads * 256)?,
+            gates: alloc("hy4_attn_gates", a.heads * 256)?,
+            partial: alloc("hy4_attn_partial", a.hidden)?,
+            key: alloc("hy4_attn_key", 128)?,
+            query: alloc(
+                "hy4_attn_query",
+                a.index.as_ref().map_or(1, |ix| ix.heads * 128),
+            )?,
+            hw: alloc("hy4_attn_hw", a.index.as_ref().map_or(1, |ix| ix.heads))?,
+            indices: raw("hy4_attn_indices", tile_rows * INDEX_KEYS * 4)?,
+            softmax_parts: raw(
+                "hy4_attn_softmax_parts",
                 tile_rows * a.heads * a.window.unwrap_or(INDEX_KEYS).div_ceil(128) * 514 * 4,
             )?,
             quant,
             scales,
             scores,
             max_groups,
-            _memory: m,
+            _marker: std::marker::PhantomData,
         })
     }
 }
@@ -145,7 +158,7 @@ impl AttentionCache<'_, '_> {
         stream: u64,
     ) -> Result<()> {
         ensure!(
-            positions.len() <= MAX_ROWS,
+            positions.len() <= batch::attn_batch_rows(),
             "Hy4 attention batch exceeds workspace"
         );
         let scratch = match self.batch.take() {
@@ -350,12 +363,12 @@ impl AttentionCache<'_, '_> {
                 .arg_u32(0)
                 .launch(stream)?;
             }
-            if a.index.is_some() {
+            if let Some(ix) = &a.index {
                 self.run_index_tile(
                     &positions[first..end],
-                    b.key,
-                    b.query,
-                    b.hw,
+                    b.key.offset(first * 128 * 2),
+                    b.query.offset(first * ix.heads * 128 * 2),
+                    b.hw.offset(first * ix.heads * 2),
                     b.quant,
                     b.scales,
                     b.scores,
@@ -385,14 +398,10 @@ impl AttentionCache<'_, '_> {
             );
             let splits = count.div_ceil(128);
             let mla = timing::span("latent_attention", stream)?;
-            // ATLAS_HY4_MLA_MMA=1: tensor-core MLA, heads <= 32, ~99KB opt-in
-            // smem. EXPERT_MMA+MLA_MMA is decode-unsafe on VERIFY rows (drafts
-            // collapsed in Step 1), so keep MLA MMA off sub-32-row VERIFY
-            // batches while expert MMA serves the FFN phases.
-            let expert_mma = std::env::var("ATLAS_HY4_EXPERT_MMA").ok().as_deref() == Some("1");
-            let mla_mma = a.heads <= 32
-                && std::env::var("ATLAS_HY4_MLA_MMA").as_deref() == Ok("1")
-                && !(expert_mma && rows < 32);
+            // ATLAS_HY4_MLA_MMA (default on; =0 disables): tensor-core MLA,
+            // heads <= 32, ~99KB dynamic smem. Keep MLA MMA off sub-32-row
+            // VERIFY batches when expert MMA is active (Step 1 draft guard).
+            let mla_mma = a.heads <= 32 && batch::mla_mma() && !(batch::expert_mma() && rows < 32);
             let (mla_kernel, mla_grid, mla_smem) = if mla_mma {
                 (
                     "hy4_mla_batch_partial_mma",
@@ -477,24 +486,5 @@ impl AttentionCache<'_, '_> {
             comm.all_reduce_async(b.partial.0, rows * a.hidden * 2, stream)?;
         }
         a.batch_norm(b.partial, a.norm, output, a.hidden, rows, stream)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use atlas_core::hy4_reference::paged::PagedLayout;
-
-    #[test]
-    fn causal_tiles_keep_the_earliest_query_window_resident() {
-        for window in [1, 2, 3, 127, 512] {
-            for page in [1, 4, 16, 128] {
-                let capacity = PagedLayout::window_pages(window, page).unwrap() * page;
-                let rows = causal_rows(Some(window), capacity);
-                assert!((1..=CAUSAL_ROWS).contains(&rows));
-                assert!(window - 1 + rows <= capacity);
-            }
-        }
-        assert_eq!(causal_rows(None, 1), INDEXED_TILE_ROWS);
     }
 }

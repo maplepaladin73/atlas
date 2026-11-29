@@ -58,11 +58,9 @@ impl AttentionCache<'_, '_> {
         };
         self.stream = Some(stream);
         if positions.len() > 1 {
-            for (i, chunk) in positions
-                .chunks(crate::layers::hy4::batch::MAX_ROWS)
-                .enumerate()
-            {
-                let offset = i * crate::layers::hy4::batch::MAX_ROWS * self.layer.hidden * 2;
+            let chunk_rows = crate::layers::hy4::batch::attn_chunk_rows(self.prefix_capturing());
+            for (i, chunk) in positions.chunks(chunk_rows).enumerate() {
+                let offset = i * chunk_rows * self.layer.hidden * 2;
                 self.forward_batch(
                     input.offset(offset),
                     output.offset(offset),

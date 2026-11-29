@@ -9,35 +9,54 @@ pub struct Hy4FfnScratch<'a> {
     gpu: &'a dyn GpuBackend,
     allocation: DevicePtr,
     pub(super) capacity: usize,
-    pub(super) signature: [usize; 7],
+    pub(super) signature: [usize; 4],
+    pub(super) intermediate: usize,
     pub(super) ptrs: [DevicePtr; 8],
     pub(super) groups: DevicePtr,
     pub(super) partials: DevicePtr,
 }
 impl Hy4Ffn<'_> {
-    pub(super) fn scratch_signature(&self) -> [usize; 7] {
-        [
-            self.h,
-            self.latent,
-            self.inter,
-            self.shared_inter,
-            self.ep.experts,
-            self.routing.top_k,
-            usize::from(self.dense),
-        ]
+    pub(super) fn scratch_signature(&self) -> [usize; 4] {
+        [self.h, self.latent, self.ep.experts, self.routing.top_k]
+    }
+    pub(super) fn required_intermediate(&self) -> Result<usize> {
+        let slots = if self.dense { 1 } else { self.routing.top_k };
+        Ok(slots
+            .checked_mul(self.inter)
+            .ok_or_else(|| anyhow::anyhow!("Hy4 scratch overflow"))?
+            .max(self.shared_inter))
     }
 }
 impl<'a> Hy4FfnScratch<'a> {
     pub fn new(block: &Hy4Ffn<'a>, capacity: usize) -> Result<Self> {
+        Self::from_layers(std::iter::once(block), capacity)
+    }
+
+    pub fn from_layers<'b>(
+        blocks: impl IntoIterator<Item = &'b Hy4Ffn<'a>>,
+        capacity: usize,
+    ) -> Result<Self>
+    where
+        'a: 'b,
+    {
         ensure!(
             capacity <= 65535,
             "Hy4 scratch row count exceeds CUDA grid.y limit"
         );
-        let [h, l, i, s, e, k, _] = block.scratch_signature();
-        let intermediate = k
-            .checked_mul(i)
-            .ok_or_else(|| anyhow::anyhow!("Hy4 scratch overflow"))?
-            .max(s);
+        let mut iter = blocks.into_iter();
+        let first = iter
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Hy4 FFN scratch requires at least one layer"))?;
+        let signature = first.scratch_signature();
+        let mut intermediate = first.required_intermediate()?;
+        for b in iter {
+            ensure!(
+                b.scratch_signature() == signature,
+                "Hy4 FFN layers must share [h, latent, experts, top_k] scratch signature"
+            );
+            intermediate = intermediate.max(b.required_intermediate()?);
+        }
+        let [h, l, e, k] = signature;
         let widths = [
             e * 4,
             k * 4,
@@ -64,13 +83,14 @@ impl<'a> Hy4FfnScratch<'a> {
         let allocation = if bytes == 0 {
             DevicePtr::NULL
         } else {
-            block.gpu.alloc(bytes)?
+            first.gpu.alloc(bytes)?
         };
         Ok(Self {
-            gpu: block.gpu,
+            gpu: first.gpu,
             allocation,
             capacity,
-            signature: block.scratch_signature(),
+            signature,
+            intermediate,
             ptrs: std::array::from_fn(|i| {
                 if allocation.is_null() {
                     allocation

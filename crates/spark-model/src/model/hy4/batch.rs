@@ -113,7 +113,7 @@ impl Runtime<'_> {
                             w.highway,
                             &history,
                             start,
-                            state.engram.as_mut().context("Hy4 batch Engram scratch")?,
+                            data.engram.as_mut().context("Hy4 batch Engram scratch")?,
                             s.comm.as_deref(),
                             stream,
                         )?;
@@ -163,7 +163,7 @@ impl Runtime<'_> {
                         w.normed,
                         w.output,
                         n as u32,
-                        &mut state.ffn,
+                        &mut data.ffn,
                         s.comm.as_deref(),
                         stream,
                     )?;

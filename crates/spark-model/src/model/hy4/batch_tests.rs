@@ -138,3 +138,130 @@ fn logits_are_skipped_on_nonfinal_chunks_and_single_sequence_capacity_is_enforce
     );
     assert_eq!(seq.seq_len, 3);
 }
+
+#[test]
+fn chunk_aligned_prefix_cache_saves_nonfinal_boundaries_and_restores_across_requests() {
+    let mut m = model();
+    m.enable_prefix_caching().unwrap();
+    let stream = m.default_stream();
+
+    // Turn 1: prefill [1, 2, 3, 4, 5, 6] in 2-token chunks ([0..2], [2..4], [4..6]).
+    // Non-final chunk [2..4] is the last non-final chunk boundary (4 + 2 >= 6),
+    // so prefix_cache saves snapshot [1, 2, 3, 4] at pos=4.
+    let mut s1 = m.alloc_sequence().unwrap();
+    assert!(
+        m.prefill_chunk(&[1, 2, 3, 4, 5, 6], &mut s1, 0, 2, false, stream)
+            .unwrap()
+            .is_null()
+    );
+    assert!(
+        m.prefill_chunk(&[1, 2, 3, 4, 5, 6], &mut s1, 2, 2, false, stream)
+            .unwrap()
+            .is_null()
+    );
+    assert!(
+        !m.prefill_chunk(&[1, 2, 3, 4, 5, 6], &mut s1, 4, 2, true, stream)
+            .unwrap()
+            .is_null()
+    );
+    assert_eq!(s1.cached_prefix_tokens, 0);
+    assert_eq!(m.borrow_dependent().prefix_cache.lock().len(), 1);
+    assert_eq!(
+        m.borrow_dependent().prefix_cache.lock()[0]
+            .borrow_dependent()
+            .history,
+        [1, 2, 3, 4]
+    );
+    m.free_sequence(&mut s1).unwrap();
+
+    // Turn 2: [1, 2, 3, 4, 7, 8] hits the 4-token snapshot at chunk 0, skips
+    // chunks [0..2] and [2..4], and only computes [4..6] ([7, 8]).
+    let mut s2 = m.alloc_sequence().unwrap();
+    assert!(
+        m.prefill_chunk(&[1, 2, 3, 4, 7, 8], &mut s2, 0, 2, false, stream)
+            .unwrap()
+            .is_null()
+    );
+    assert_eq!(s2.cached_prefix_tokens, 2);
+    assert_eq!(s2.seq_len, 2);
+    // Underlying request state was restored directly to pos=4 at chunk 0.
+    assert_eq!(m.borrow_dependent().restored_len(s2.slot_idx), 4);
+    assert!(
+        m.prefill_chunk(&[1, 2, 3, 4, 7, 8], &mut s2, 2, 2, false, stream)
+            .unwrap()
+            .is_null()
+    );
+    assert_eq!(s2.cached_prefix_tokens, 4);
+    assert_eq!(s2.seq_len, 4);
+    assert!(
+        !m.prefill_chunk(&[1, 2, 3, 4, 7, 8], &mut s2, 4, 2, true, stream)
+            .unwrap()
+            .is_null()
+    );
+    assert_eq!(s2.tokens, [1, 2, 3, 4, 7, 8]);
+    assert_eq!(
+        m.borrow_dependent().requests.lock()[&s2.slot_idx]
+            .borrow_dependent()
+            .history,
+        [1, 2, 3, 4, 7, 8]
+    );
+    assert_eq!(
+        m.borrow_dependent().requests.lock()[&s2.slot_idx]
+            .borrow_dependent()
+            .layers[0]
+            .attn
+            .committed_len(),
+        6
+    );
+    m.free_sequence(&mut s2).unwrap();
+}
+
+#[test]
+fn prefix_cache_synchronizes_worker_rank_via_save_and_restore_wire_commands() {
+    let gpu = MockGpuBackend::new();
+    let weights = store(&gpu);
+    let mut c = config();
+    c.tp_world_size = 2;
+    c.ep_world_size = 2;
+    c.tp_rank = 1;
+    c.ep_rank = 1;
+    let comm = Arc::new(StopComm(Mutex::new(Vec::new()), 1));
+    let m = Hy4Model::new(c, weights, Box::new(gpu), Some(comm), 32, 2, 2).unwrap();
+    let mut seq = m.alloc_sequence().unwrap();
+    let slot = seq.slot_idx as u32;
+    m.borrow_dependent()
+        .requests
+        .lock()
+        .get_mut(&seq.slot_idx)
+        .unwrap()
+        .with_dependent_mut(|_, data| {
+            data.history = vec![11, 12, 13, 14];
+        });
+
+    let write_cmd = |words: [u32; 4]| {
+        m.borrow_owner()
+            .gpu
+            .copy_h2d(
+                &words
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+                m.borrow_dependent().command,
+            )
+            .unwrap();
+    };
+    write_cmd([super::prefix_cache::PREFIX_SAVE, slot, 4, 0]);
+    assert!(m.ep_worker_step(&mut []).unwrap());
+    assert_eq!(m.borrow_dependent().prefix_cache.lock().len(), 1);
+    m.free_sequence(&mut seq).unwrap();
+
+    let mut seq2 = m.alloc_sequence().unwrap();
+    let slot2 = seq2.slot_idx as u32;
+    write_cmd([super::prefix_cache::PREFIX_RESTORE, slot2, 4, 0]);
+    assert!(m.ep_worker_step(&mut []).unwrap());
+    let requests = m.borrow_dependent().requests.lock();
+    let data = requests[&seq2.slot_idx].borrow_dependent();
+    assert_eq!(data.history, [11, 12, 13, 14]);
+    drop(requests);
+    m.free_sequence(&mut seq2).unwrap();
+}

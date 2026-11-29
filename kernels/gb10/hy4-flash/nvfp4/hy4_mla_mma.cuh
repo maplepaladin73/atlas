@@ -117,6 +117,19 @@ extern "C" __global__ void hy4_mla_batch_partial_mma(
     unsigned row_count = window
         ? min(pos + 1, window)
         : min(pos / 4, index_stride / 4 - 1) * 4 + pos % 4 + 1;
+    if (first >= row_count) {
+        float* out = partials + (((size_t)row * heads + h0) * splits + part) * 514;
+        for (unsigned h = 0; h < hn; ++h) {
+            for (unsigned d = tid; d < MLM_DIMS; d += blockDim.x) {
+                out[h * splits * 514 + d] = 0.f;
+            }
+        }
+        if (tid < hn) {
+            out[tid * splits * 514 + 512] = -INFINITY;
+            out[tid * splits * 514 + 513] = 0.f;
+        }
+        return;
+    }
     unsigned begin = window && pos + 1 > window ? pos + 1 - window : 0;
     for (unsigned i = tid; i < MLM_KEYS; i += blockDim.x) {
         unsigned at = first + i;
@@ -163,6 +176,7 @@ extern "C" __global__ void hy4_mla_batch_partial_mma(
     const unsigned bc2 = ((lane >> 3) & 1) * 8;
 
     for (unsigned chunk = 0; chunk < 2; ++chunk) {
+        if (chunk == 1 && first + MLM_KCH >= row_count) break;
         // ---- gather this chunk's 64 keys x 576 dims ----
         for (unsigned i = tid; i < MLM_KCH * (MLM_SCORE_DIMS / 8);
              i += blockDim.x) {

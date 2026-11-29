@@ -25,6 +25,7 @@ mod collectives;
 mod compute;
 mod draft;
 mod model_trait;
+mod prefix_cache;
 mod rollback_benchmark;
 mod speculation;
 #[cfg(test)]
@@ -71,11 +72,11 @@ struct RequestOwner {
 }
 struct RequestLayer<'a> {
     attn: AttentionCache<'a, 'a>,
-    ffn: Hy4FfnScratch<'a>,
-    engram: Option<EngramScratch<'a>>,
 }
 struct RequestData<'a> {
     layers: Vec<RequestLayer<'a>>,
+    ffn: Hy4FfnScratch<'a>,
+    engram: Option<EngramScratch<'a>>,
     history: Vec<u32>,
     poisoned: bool,
     checkpoint: Option<speculation::Checkpoint<'a>>,
@@ -107,6 +108,8 @@ struct Runtime<'a> {
     prefill: batch::Workspace<'a>,
     verify_logits: std::sync::atomic::AtomicBool,
     head_rows: std::sync::atomic::AtomicUsize,
+    prefix_caching: std::sync::atomic::AtomicBool,
+    prefix_cache: Mutex<Vec<prefix_cache::PrefixCell>>,
     benchmark: bool,
     benchmark_done: std::sync::atomic::AtomicBool,
 }
@@ -290,6 +293,10 @@ impl Hy4Model {
                 )?,
                 verify_logits: std::sync::atomic::AtomicBool::new(false),
                 head_rows: std::sync::atomic::AtomicUsize::new(0),
+                prefix_caching: std::sync::atomic::AtomicBool::new(prefix_cache::enabled_from_env(
+                    std::env::var("ATLAS_HY4_PREFIX_CACHE").ok().as_deref(),
+                )),
+                prefix_cache: Mutex::new(Vec::new()),
                 benchmark: benchmark::enabled()?,
                 benchmark_done: std::sync::atomic::AtomicBool::new(false),
             })
@@ -339,7 +346,7 @@ impl Runtime<'_> {
                 layers: self.layers.clone(),
             },
             |owner| {
-                let mut layers = Vec::new();
+                let mut layers = Vec::with_capacity(owner.layers.len());
                 for cell in &owner.layers {
                     let b = cell.borrow_dependent();
                     layers.push(RequestLayer {
@@ -348,13 +355,18 @@ impl Runtime<'_> {
                             owner.shared.max_seq,
                             owner.shared.page_size,
                         )?,
-                        ffn: Hy4FfnScratch::new(
-                            &b.ffn,
-                            crate::layers::hy4::batch::prefill_rows().min(s.max_seq),
-                        )?,
-                        engram: b.engram.as_ref().map(Hy4Engram::scratch).transpose()?,
                     });
                 }
+                let ffn = Hy4FfnScratch::from_layers(
+                    owner.layers.iter().map(|c| &c.borrow_dependent().ffn),
+                    crate::layers::hy4::batch::prefill_rows().min(s.max_seq),
+                )?;
+                let engram = owner
+                    .layers
+                    .iter()
+                    .find_map(|c| c.borrow_dependent().engram.as_ref())
+                    .map(Hy4Engram::scratch)
+                    .transpose()?;
                 Ok::<_, anyhow::Error>(RequestData {
                     draft: if self.drafter.is_some() {
                         Some(draft::State::new(
@@ -365,6 +377,8 @@ impl Runtime<'_> {
                         None
                     },
                     layers,
+                    ffn,
+                    engram,
                     history: Vec::new(),
                     poisoned: false,
                     checkpoint: None,
