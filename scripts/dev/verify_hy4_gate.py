@@ -134,7 +134,8 @@ def verify_tool_call_grammar(url: str, model: str) -> None:
 
 
 def verify_prefix_cache_parity(url: str, model: str, chunk_tokens: int) -> None:
-    shared_prefix = build_padding_block(chunk_tokens + 600, "prefix-cache-shared")
+    nonce = int(time.time() * 1000)
+    shared_prefix = build_padding_block(chunk_tokens + 600, f"prefix-cache-{nonce}")
     question = (
         "\n\nQuestion: What is the checksum of section 0000 in the log above, "
         "and what is 17 * 19? Answer concisely."
