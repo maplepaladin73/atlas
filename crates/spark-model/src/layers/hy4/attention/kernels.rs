@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::loader::Hy4Attention;
+use super::{cache::AttentionCache, loader::Hy4Attention};
 use anyhow::Result;
 use spark_runtime::{
     gpu::{DevicePtr, GpuBackend, KernelHandle},
     kernel_args::KernelLaunch,
 };
+
+pub(super) const INDEX_KEYS: usize = 2048;
 
 pub(super) struct Kernels {
     pub linear: KernelHandle,
@@ -173,5 +175,98 @@ impl Hy4Attention<'_> {
             .arg_u32(input_stride as u32)
             .arg_u32(output_stride as u32)
             .launch(stream)
+    }
+}
+
+impl AttentionCache<'_, '_> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_tile_mla(
+        &self,
+        absorbed: DevicePtr,
+        indices: DevicePtr,
+        softmax_parts: DevicePtr,
+        latent_out: DevicePtr,
+        rows: usize,
+        start_position: usize,
+        count: usize,
+        splits: usize,
+        mla_mma: bool,
+        stream: u64,
+    ) -> Result<()> {
+        let a = self.layer;
+        let gpu = a.memory.gpu;
+        if mla_mma
+            && let Some(w) = a.window
+            && crate::layers::hy4::batch::mla_swa_multirow()
+        {
+            return KernelLaunch::new(
+                gpu,
+                gpu.op_cache()
+                    .kernel(gpu, "hy4_mla", "hy4_mla_swa_r2_smem_mma")?,
+            )
+            .grid([1, rows.div_ceil(2) as u32, a.heads.div_ceil(16) as u32])
+            .block([256, 1, 1])
+            .shared_mem(82304)
+            .arg_ptr(absorbed)
+            .arg_ptr(self.latent)
+            .arg_ptr(self.table)
+            .arg_ptr(a.sink)
+            .arg_ptr(latent_out)
+            .arg_u32(start_position as u32)
+            .arg_u32(self.layout.page_size as u32)
+            .arg_u32(self.layout.table.len() as u32)
+            .arg_u32(w as u32)
+            .arg_u32(rows as u32)
+            .arg_u32(a.heads as u32)
+            .launch(stream);
+        }
+        let (mla_kernel, mla_grid, mla_smem) = if mla_mma {
+            (
+                "hy4_mla_batch_partial_mma",
+                [splits as u32, rows as u32, a.heads.div_ceil(16) as u32],
+                100544,
+            )
+        } else {
+            (
+                "hy4_mla_batch_partial",
+                [a.heads as u32, splits as u32, rows as u32],
+                0,
+            )
+        };
+        KernelLaunch::new(gpu, gpu.op_cache().kernel(gpu, "hy4_mla", mla_kernel)?)
+            .grid(mla_grid)
+            .block([256, 1, 1])
+            .shared_mem(mla_smem)
+            .arg_ptr(absorbed)
+            .arg_ptr(self.latent)
+            .arg_ptr(self.table)
+            .arg_ptr(if a.window.is_some() {
+                DevicePtr::NULL
+            } else {
+                indices
+            })
+            .arg_ptr(softmax_parts)
+            .arg_u32(start_position as u32)
+            .arg_u32(self.layout.page_size as u32)
+            .arg_u32(self.layout.table.len() as u32)
+            .arg_u32(a.window.unwrap_or(0) as u32)
+            .arg_u32(count as u32)
+            .arg_u32(splits as u32)
+            .arg_u32(a.heads as u32)
+            .arg_u32(INDEX_KEYS as u32)
+            .launch(stream)?;
+        KernelLaunch::new(
+            gpu,
+            gpu.op_cache()
+                .kernel(gpu, "hy4_mla", "hy4_mla_batch_merge")?,
+        )
+        .grid([a.heads as u32, rows as u32, 1])
+        .block([256, 1, 1])
+        .arg_ptr(softmax_parts)
+        .arg_ptr(a.sink)
+        .arg_ptr(latent_out)
+        .arg_u32(splits as u32)
+        .arg_u32(a.heads as u32)
+        .launch(stream)
     }
 }

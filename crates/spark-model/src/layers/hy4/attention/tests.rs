@@ -438,11 +438,11 @@ fn packed_prefill_runs_single_batch_projection_and_64_row_swa_tiles() {
     cache
         .forward(DevicePtr(1), DevicePtr(2), &positions, Some(&comm), 17)
         .unwrap();
-    // 512 rows <= prefill_rows() (1024): 1 pair_exchange + 1 all_reduce, and
-    // 512 / 64 = 8 SWA causal tiles (11 outer launches + 8 * 5 tile launches = 51).
+    // 512 rows <= prefill_rows() (4096): 1 pair_exchange + 1 all_reduce, and
+    // 512 / 64 = 8 SWA causal tiles (11 outer launches + 8 * 4 fused SWA R=2 tile launches = 43).
     assert_eq!(comm.exchanges.lock().unwrap().len(), 1);
     assert_eq!(comm.calls.lock().unwrap().len(), 1);
-    assert_eq!(gpu.launch_count(), 11 + 8 * 5);
+    assert_eq!(gpu.launch_count(), 11 + 8 * 4);
     assert_eq!(cache.committed_len(), 512);
     // Speculative VERIFY prefix capture keeps 8-row SWA causal tiles:
     // 16 rows under prefix capture -> 2 tiles of 8 (11 + 2 * 5 = 21 launches).
