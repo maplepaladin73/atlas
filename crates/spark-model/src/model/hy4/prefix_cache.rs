@@ -17,7 +17,7 @@ use std::sync::atomic::Ordering;
 
 pub(super) const PREFIX_SAVE: u32 = 10;
 pub(super) const PREFIX_RESTORE: u32 = 11;
-pub(super) const PREFIX_TAIL_GRANULE: usize = 512;
+pub(super) const PREFIX_TAIL_GRANULE: usize = 64;
 const MAX_PREFIX_SNAPSHOTS: usize = 4;
 
 pub(super) struct PrefixSnapshot<'a> {
@@ -54,18 +54,120 @@ impl Hy4Model {
         }
         Ok(())
     }
+
+    pub(super) fn prefill_chunks_with_prefix(
+        &self,
+        tokens: &[u32],
+        seq: &mut crate::traits::SequenceState,
+        start: usize,
+        end: usize,
+        last: bool,
+        stream: u64,
+    ) -> Result<DevicePtr> {
+        let s = self.borrow_owner();
+        let r = self.borrow_dependent();
+        let prefix_caching = r.prefix_caching.load(Ordering::Relaxed);
+        let cap = r.prefill.capacity;
+        let g = PREFIX_TAIL_GRANULE;
+        let mut logits = DevicePtr::NULL;
+        for chunk in tokens[start..end].chunks(cap) {
+            let sub_start = seq.seq_len;
+            let sub_end = sub_start + chunk.len();
+            let sub_last = last && sub_end == end;
+            if prefix_caching
+                && sub_start == 0
+                && (tokens.len() > cap || tokens.len() > g)
+                && let Some((idx, restored)) = r.match_prefix(tokens, cap)
+            {
+                let stream = self.eager_stream(stream)?;
+                self.send([
+                    PREFIX_RESTORE,
+                    u32::try_from(seq.slot_idx)?,
+                    u32::try_from(restored)?,
+                    u32::try_from(idx)?,
+                ])?;
+                r.restore_prefix(seq.slot_idx, restored, idx, stream)?;
+            }
+            if prefix_caching && !sub_last && r.restored_len(seq.slot_idx) >= sub_end {
+                seq.tokens.extend_from_slice(chunk);
+                seq.seq_len = sub_end;
+                seq.cached_prefix_tokens = sub_end;
+                continue;
+            }
+            if prefix_caching && sub_last && tokens.len() > cap {
+                let tail_cut = ((end - 1) / g) * g;
+                if tail_cut > sub_start {
+                    let restored = r.restored_len(seq.slot_idx);
+                    if restored >= tail_cut {
+                        seq.tokens.extend_from_slice(&tokens[sub_start..tail_cut]);
+                        seq.seq_len = tail_cut;
+                        seq.cached_prefix_tokens = tail_cut;
+                    } else {
+                        if restored > sub_start {
+                            seq.tokens.extend_from_slice(&tokens[sub_start..restored]);
+                            seq.seq_len = restored;
+                            seq.cached_prefix_tokens = restored;
+                        }
+                        let batch_start = seq.seq_len;
+                        self.forward_rows(
+                            &tokens[batch_start..tail_cut],
+                            seq,
+                            super::batch::BATCH,
+                            stream,
+                        )?;
+                        let stream = self.eager_stream(stream)?;
+                        self.send([
+                            PREFIX_SAVE,
+                            u32::try_from(seq.slot_idx)?,
+                            u32::try_from(tail_cut)?,
+                            0,
+                        ])?;
+                        r.save_prefix(s, seq.slot_idx, tail_cut, stream)?;
+                    }
+                    logits =
+                        self.forward_rows(&tokens[tail_cut..end], seq, super::batch::LAST, stream)?;
+                    continue;
+                }
+            }
+            let mode = if sub_last {
+                super::batch::LAST
+            } else {
+                super::batch::BATCH
+            };
+            logits = self.forward_rows(chunk, seq, mode, stream)?;
+            if prefix_caching && !sub_last && sub_end + chunk.len() >= tokens.len() {
+                let stream = self.eager_stream(stream)?;
+                self.send([
+                    PREFIX_SAVE,
+                    u32::try_from(seq.slot_idx)?,
+                    u32::try_from(sub_end)?,
+                    0,
+                ])?;
+                r.save_prefix(s, seq.slot_idx, sub_end, stream)?;
+            }
+        }
+        Ok(logits)
+    }
 }
 
 impl Runtime<'_> {
     /// Finds the longest cached snapshot in `self.prefix_cache` whose length
     /// `s` is strictly `< tokens.len()`, matches `tokens[..s]` exactly, and
-    /// lands either on a full `step` chunk boundary or on a `512`-token tail
+    /// lands either on a full `step` chunk boundary or on a `64`-token tail
     /// boundary inside the final `step` chunk of `tokens`.
     pub(super) fn match_prefix(&self, tokens: &[u32], step: usize) -> Option<(usize, usize)> {
-        if step == 0 || tokens.len() <= step {
+        if step == 0 {
             return None;
         }
         let granule = step.min(PREFIX_TAIL_GRANULE);
+        if tokens.len() <= step && tokens.len() <= PREFIX_TAIL_GRANULE {
+            return None;
+        }
+        let min_len = if step < PREFIX_TAIL_GRANULE {
+            step
+        } else {
+            PREFIX_TAIL_GRANULE
+        };
         let last_chunk_start = ((tokens.len() - 1) / step) * step;
         let cache = self.prefix_cache.lock();
         cache
@@ -76,7 +178,7 @@ impl Runtime<'_> {
                 let s = snap.history.len();
                 let aligned =
                     s.is_multiple_of(step) || (s >= last_chunk_start && s.is_multiple_of(granule));
-                (s >= step && s < tokens.len() && aligned && tokens[..s] == snap.history[..])
+                (s >= min_len && s < tokens.len() && aligned && tokens[..s] == snap.history[..])
                     .then_some((idx, s))
             })
             .max_by_key(|&(_, s)| s)

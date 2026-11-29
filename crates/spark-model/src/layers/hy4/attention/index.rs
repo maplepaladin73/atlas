@@ -310,23 +310,15 @@ impl AttentionCache<'_, '_> {
                 .arg_u32(rows as u32)
                 .launch(stream)?;
         }
-        // Per-row state copies are only needed while prefix capture is active
-        // (speculative VERIFY); otherwise the cache scratch keeps the last
-        // row's selection, which is all the DFly target reads.
-        let capturing = self.prefix_capturing();
+        // Copy each row's selected indices directly into the prefix state
+        // buffer when capturing (avoiding a redundant per-row D2D bounce
+        // through self.scratch.indices), and update self.scratch.indices once
+        // with the final row's selection for the DFly target.
         for r in 0..rows {
-            if capturing && a.window.is_none() {
-                gpu.copy_d2d_async(
-                    indices.offset(r * 2048 * 4),
-                    self.scratch.indices,
-                    2048 * 4,
-                    stream,
-                )?;
-            }
             self.len += 1;
-            self.record_prefix(stream)?;
+            self.record_prefix_from(indices.offset(r * 2048 * 4), stream)?;
         }
-        if !capturing && a.window.is_none() {
+        if a.window.is_none() {
             gpu.copy_d2d_async(
                 indices.offset((rows - 1) * 2048 * 4),
                 self.scratch.indices,

@@ -82,6 +82,14 @@ pub(crate) fn mla_swa_multirow() -> bool {
     std::env::var("ATLAS_HY4_MLA_SWA_MULTIROW").ok().as_deref() != Some("0")
 }
 
+/// `ATLAS_HY4_MLA_DSA_FUSED`: fused single-launch DSA tensor-core MLA
+/// (`hy4_mla_dsa_fused_mma`, 100.3 KiB dynamic smem) when `count <= 512` and
+/// `heads >= 16`, eliminating `softmax_parts` global writes/reads and
+/// `hy4_mla_batch_merge` on the 12 DSA layers. Default ON (`!= "0"`).
+pub(crate) fn mla_dsa_fused() -> bool {
+    std::env::var("ATLAS_HY4_MLA_DSA_FUSED").ok().as_deref() != Some("0")
+}
+
 pub(crate) fn router_mma_from_env(v: Option<&str>) -> bool {
     v == Some("1")
 }

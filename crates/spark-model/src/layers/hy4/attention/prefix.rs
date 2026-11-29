@@ -68,6 +68,11 @@ impl AttentionCache<'_, '_> {
     }
 
     pub(super) fn record_prefix(&mut self, stream: u64) -> Result<()> {
+        let src = self.scratch.indices;
+        self.record_prefix_from(src, stream)
+    }
+
+    pub(super) fn record_prefix_from(&mut self, indices_src: DevicePtr, stream: u64) -> Result<()> {
         let Some(p) = self.prefix.as_mut() else {
             return Ok(());
         };
@@ -88,7 +93,7 @@ impl AttentionCache<'_, '_> {
                 stream,
             )?;
             gpu.copy_d2d_async(
-                self.scratch.indices,
+                indices_src,
                 p.states.offset(row * STATE_BYTES + TAIL_BYTES),
                 INDEX_BYTES,
                 stream,
