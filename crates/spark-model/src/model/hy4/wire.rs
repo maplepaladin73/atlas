@@ -62,6 +62,12 @@ impl Hy4Model {
             speculation::COMMIT => {
                 r.commit(s, slot, words[2] as usize, words[3] as usize, stream)?;
             }
+            prefix_cache::PREFIX_SAVE => {
+                r.save_prefix(s, slot, words[2] as usize, stream)?;
+            }
+            prefix_cache::PREFIX_RESTORE => {
+                r.restore_prefix(slot, words[2] as usize, words[3] as usize, stream)?;
+            }
             ALLOC => {
                 let requests = r.requests.lock();
                 if let Some(request) = requests.get(&slot) {

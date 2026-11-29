@@ -183,14 +183,50 @@ impl Model for Hy4Model {
         if start == 0 {
             self.maybe_verify_benchmark(tokens, seq, stream)?;
         }
+        let s = self.borrow_owner();
+        let r = self.borrow_dependent();
+        let prefix_caching = r.prefix_caching.load(std::sync::atomic::Ordering::Relaxed);
         let mut logits = DevicePtr::NULL;
-        for chunk in tokens[start..end].chunks(self.borrow_dependent().prefill.capacity) {
-            let mode = if last && seq.seq_len + chunk.len() == end {
+        for chunk in tokens[start..end].chunks(r.prefill.capacity) {
+            let sub_start = seq.seq_len;
+            let sub_end = sub_start + chunk.len();
+            let sub_last = last && sub_end == end;
+            if prefix_caching && !sub_last {
+                if sub_start == 0
+                    && let Some((idx, restored)) = r.match_prefix(tokens, chunk.len())
+                {
+                    let stream = self.eager_stream(stream)?;
+                    self.send([
+                        prefix_cache::PREFIX_RESTORE,
+                        u32::try_from(seq.slot_idx)?,
+                        u32::try_from(restored)?,
+                        u32::try_from(idx)?,
+                    ])?;
+                    r.restore_prefix(seq.slot_idx, restored, idx, stream)?;
+                }
+                if r.restored_len(seq.slot_idx) >= sub_end {
+                    seq.tokens.extend_from_slice(chunk);
+                    seq.seq_len = sub_end;
+                    seq.cached_prefix_tokens = sub_end;
+                    continue;
+                }
+            }
+            let mode = if sub_last {
                 super::batch::LAST
             } else {
                 super::batch::BATCH
             };
             logits = self.forward_rows(chunk, seq, mode, stream)?;
+            if prefix_caching && !sub_last && sub_end + chunk.len() >= tokens.len() {
+                let stream = self.eager_stream(stream)?;
+                self.send([
+                    prefix_cache::PREFIX_SAVE,
+                    u32::try_from(seq.slot_idx)?,
+                    u32::try_from(sub_end)?,
+                    0,
+                ])?;
+                r.save_prefix(s, seq.slot_idx, sub_end, stream)?;
+            }
         }
         seq.prompt_len = tokens.len();
         Ok(if last { logits } else { DevicePtr::NULL })

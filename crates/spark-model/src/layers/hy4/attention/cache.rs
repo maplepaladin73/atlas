@@ -214,23 +214,30 @@ impl<'layer, 'gpu> AttentionCache<'layer, 'gpu> {
         Ok(copy)
     }
 
-    pub fn copy_state_from(&mut self, source: &Self, stream: u64) -> Result<()> {
+    pub fn copy_state_from(&mut self, source: &AttentionCache<'_, '_>, stream: u64) -> Result<()> {
         self.copy_state_from_impl(source, stream, false)
     }
 
-    pub fn copy_committed_state_from(&mut self, source: &Self, stream: u64) -> Result<()> {
+    pub fn copy_committed_state_from(
+        &mut self,
+        source: &AttentionCache<'_, '_>,
+        stream: u64,
+    ) -> Result<()> {
         self.copy_state_from_impl(source, stream, true)
     }
 
     fn copy_state_from_impl(
         &mut self,
-        source: &Self,
+        source: &AttentionCache<'_, '_>,
         stream: u64,
         committed_only: bool,
     ) -> Result<()> {
         ensure!(
             !source.poisoned
-                && std::ptr::eq(self.layer, source.layer)
+                && std::ptr::eq(
+                    self.layer as *const _ as *const (),
+                    source.layer as *const _ as *const (),
+                )
                 && self.max_tokens == source.max_tokens
                 && self.layout.page_size == source.layout.page_size
                 && self.layout.table == source.layout.table
@@ -259,6 +266,12 @@ impl<'layer, 'gpu> AttentionCache<'layer, 'gpu> {
                     gpu.copy_d2d_async(source.pool, self.pool, pool_bytes, stream)?;
                 }
                 gpu.copy_d2d_async(source.tail, self.tail, 4 * 128 * 2, stream)?;
+                gpu.copy_d2d_async(
+                    source.scratch.indices,
+                    self.scratch.indices,
+                    2048 * 4,
+                    stream,
+                )?;
             }
         } else {
             gpu.copy_d2d_async(source.latent, self.latent, self.latent_bytes, stream)?;

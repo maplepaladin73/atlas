@@ -96,6 +96,9 @@ pub fn build_model(
         if use_speculative {
             model.enable_dfly()?;
         }
+        if prefix_cache.is_active() {
+            model.enable_prefix_caching()?;
+        }
         return Ok(Box::new(model));
     }
     crate::weight_loader::qwen4_exp::mode::validate(

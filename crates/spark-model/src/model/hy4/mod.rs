@@ -25,6 +25,7 @@ mod collectives;
 mod compute;
 mod draft;
 mod model_trait;
+mod prefix_cache;
 mod rollback_benchmark;
 mod speculation;
 #[cfg(test)]
@@ -107,6 +108,8 @@ struct Runtime<'a> {
     prefill: batch::Workspace<'a>,
     verify_logits: std::sync::atomic::AtomicBool,
     head_rows: std::sync::atomic::AtomicUsize,
+    prefix_caching: std::sync::atomic::AtomicBool,
+    prefix_cache: Mutex<Vec<prefix_cache::PrefixCell>>,
     benchmark: bool,
     benchmark_done: std::sync::atomic::AtomicBool,
 }
@@ -290,6 +293,10 @@ impl Hy4Model {
                 )?,
                 verify_logits: std::sync::atomic::AtomicBool::new(false),
                 head_rows: std::sync::atomic::AtomicUsize::new(0),
+                prefix_caching: std::sync::atomic::AtomicBool::new(prefix_cache::enabled_from_env(
+                    std::env::var("ATLAS_HY4_PREFIX_CACHE").ok().as_deref(),
+                )),
+                prefix_cache: Mutex::new(Vec::new()),
                 benchmark: benchmark::enabled()?,
                 benchmark_done: std::sync::atomic::AtomicBool::new(false),
             })
