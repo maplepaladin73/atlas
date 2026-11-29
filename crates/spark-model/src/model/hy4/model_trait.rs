@@ -159,6 +159,13 @@ impl Model for Hy4Model {
     fn prefill(&self, tokens: &[u32], seq: &mut SequenceState, stream: u64) -> Result<DevicePtr> {
         self.prefill_chunk(tokens, seq, 0, tokens.len(), true, stream)
     }
+    fn align_prefill_chunk(&self, offset: usize, len: usize, total: usize) -> usize {
+        let cap = self.borrow_dependent().prefill.capacity;
+        if cap == 0 || offset + len >= total || len <= cap {
+            return len;
+        }
+        (len / cap) * cap
+    }
     fn prefill_chunk(
         &self,
         tokens: &[u32],
