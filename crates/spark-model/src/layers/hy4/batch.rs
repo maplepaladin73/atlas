@@ -82,12 +82,13 @@ pub(crate) fn mla_swa_multirow() -> bool {
     std::env::var("ATLAS_HY4_MLA_SWA_MULTIROW").ok().as_deref() != Some("0")
 }
 
-/// `ATLAS_HY4_MLA_DSA_FUSED`: fused single-launch DSA tensor-core MLA
+/// `ATLAS_HY4_MLA_DSA_FUSED`: opt-in fused single-launch DSA tensor-core MLA
 /// (`hy4_mla_dsa_fused_mma`, 100.3 KiB dynamic smem) when `count <= 512` and
-/// `heads >= 16`, eliminating `softmax_parts` global writes/reads and
-/// `hy4_mla_batch_merge` on the 12 DSA layers. Default ON (`!= "0"`).
+/// `heads >= 16`. Default OFF (`== "1"`): changing DSA online-softmax chunks
+/// from 128 to 64 keys on early prefill rows alters greedy decode acceptance
+/// on `edit-sql`/`code-limiter` without improving 4K/16K cold prefill.
 pub(crate) fn mla_dsa_fused() -> bool {
-    std::env::var("ATLAS_HY4_MLA_DSA_FUSED").ok().as_deref() != Some("0")
+    std::env::var("ATLAS_HY4_MLA_DSA_FUSED").ok().as_deref() == Some("1")
 }
 
 pub(crate) fn router_mma_from_env(v: Option<&str>) -> bool {
