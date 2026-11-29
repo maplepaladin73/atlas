@@ -170,14 +170,13 @@ impl<'a> Hy4Engram<'a> {
                 .arg_u32(rows as u32)
                 .launch(stream)?;
             self.record_lookup_event(stream)?;
-            drop(rowcache_guard);
+            let _ = rowcache_guard;
         }
         // Tensor-core path for the projections (same GEMM as the scalar
         // kernel: bias iff topology[0]==0, weight column window starting at
-        // heads.start*dim) when the shared linear-mma flag is on.
-        let mma = std::env::var("ATLAS_HY4_LINEAR_MMA").ok().as_deref() == Some("1")
-            && local.is_multiple_of(32)
-            && rows >= 32;
+        // heads.start*dim) when the shared linear-mma flag is on (default on;
+        // ATLAS_HY4_LINEAR_MMA=0 disables).
+        let mma = batch::linear_mma() && local.is_multiple_of(32) && rows >= 32;
         for i in 0..5 {
             let _project = super::super::timing::span("engram_project", stream)?;
             let (out, stride) = if i == 4 {

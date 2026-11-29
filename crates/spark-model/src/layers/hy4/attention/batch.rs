@@ -385,14 +385,10 @@ impl AttentionCache<'_, '_> {
             );
             let splits = count.div_ceil(128);
             let mla = timing::span("latent_attention", stream)?;
-            // ATLAS_HY4_MLA_MMA=1: tensor-core MLA, heads <= 32, ~99KB opt-in
-            // smem. EXPERT_MMA+MLA_MMA is decode-unsafe on VERIFY rows (drafts
-            // collapsed in Step 1), so keep MLA MMA off sub-32-row VERIFY
-            // batches while expert MMA serves the FFN phases.
-            let expert_mma = std::env::var("ATLAS_HY4_EXPERT_MMA").ok().as_deref() == Some("1");
-            let mla_mma = a.heads <= 32
-                && std::env::var("ATLAS_HY4_MLA_MMA").as_deref() == Ok("1")
-                && !(expert_mma && rows < 32);
+            // ATLAS_HY4_MLA_MMA (default on; =0 disables): tensor-core MLA,
+            // heads <= 32, ~99KB dynamic smem. Keep MLA MMA off sub-32-row
+            // VERIFY batches when expert MMA is active (Step 1 draft guard).
+            let mla_mma = a.heads <= 32 && batch::mla_mma() && !(batch::expert_mma() && rows < 32);
             let (mla_kernel, mla_grid, mla_smem) = if mla_mma {
                 (
                     "hy4_mla_batch_partial_mma",

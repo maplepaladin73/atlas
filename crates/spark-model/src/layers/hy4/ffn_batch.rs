@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use super::batch;
 use super::ffn::Hy4Ffn;
 use super::timing;
 use anyhow::Result;
 use spark_runtime::{gpu::DevicePtr, kernel_args::KernelLaunch};
 
-/// Tensor-core expert path, gated by ATLAS_HY4_EXPERT_MMA=1: native-FP4
-/// (mxf4nvf4). Each phase's bf16 activations are quantized into a packed-FP4
-/// side buffer ([a_rows*k/2 e2m1 nibbles | a_rows*k/16 e4m3 scales], built by
-/// `hy4_expert_quantize` in the same module) and consumed by
+/// Tensor-core expert path (`ATLAS_HY4_EXPERT_MMA`, default on; `=0` disables):
+/// native-FP4 (`mxf4nvf4`). Each phase's bf16 activations are quantized into a
+/// packed-FP4 side buffer ([a_rows*k/2 e2m1 nibbles | a_rows*k/16 e4m3 scales],
+/// built by `hy4_expert_quantize` in the same module) and consumed by
 /// `hy4_batch_expert_mma`.
 ///
-/// When the gate is unset — or a phase's K/N is not a multiple of the
+/// When `ATLAS_HY4_EXPERT_MMA=0` — or a phase's K/N is not a multiple of the
 /// kernel's 128-wide stage — the proven `hy4_batch_expert` kernel keeps
 /// serving the phase unchanged. VERIFY rows (≤6) stay on that kernel too:
 /// the MMA CTA is 128 columns × 64 rows, so a 6-row VERIFY launches mostly
@@ -40,8 +41,7 @@ impl Hy4Ffn<'_> {
         // rows (x); down consumes the `rows*slots` activated slot rows.
         let phase_rows = [rows as usize, rows as usize * slots];
         let phase_k = [h, i];
-        let phase_native = rows >= MMA_MIN_ROWS
-            && std::env::var("ATLAS_HY4_EXPERT_MMA").ok().as_deref() == Some("1");
+        let phase_native = rows >= MMA_MIN_ROWS && batch::expert_mma();
         // Packed-FP4 prequant buffer per phase. Two ops-cache tags keep the
         // gate/up and down buffers independent (they overlap in time only
         // within this call, but grow-only scratch is keyed per phase anyway).
