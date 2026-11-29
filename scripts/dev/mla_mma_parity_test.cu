@@ -87,9 +87,7 @@ int main(int argc, char** argv) {
     CK(cudaGetLastError());
     CK(cudaDeviceSynchronize());
 
-    // MMA launch: grid [splits, rows, 16-head tiles], dynamic shared
-    CK(cudaFuncSetAttribute(hy4_mla_batch_partial_mma,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, MLM_SMEM_BYTES));
+    // MMA launch: grid [splits, rows, 16-head tiles], dynamic shared (<= 48 KB)
     dim3 g_mma(splits, rows, (heads + 15) / 16);
     hy4_mla_batch_partial_mma<<<g_mma, 256, MLM_SMEM_BYTES>>>(
         dq, dcache, dtable, dindices, dp_mma, position, page_size, columns,
