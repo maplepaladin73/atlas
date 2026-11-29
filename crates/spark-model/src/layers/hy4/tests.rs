@@ -376,3 +376,114 @@ fn head_promotes_bf16_parameters_and_releases_only_its_copies() {
     }
     assert_eq!(gpu.alloc_count(), initial);
 }
+
+#[test]
+fn wide_prefill_512_and_1024_group_rows_cover_all_tiles_past_256() {
+    // Contract check on the CUDA kernel source: 256-thread block tiles over
+    // `rows` in 256-row steps with a running `carry` (PR #154 regression guard).
+    let cuh = include_str!("../../../../../kernels/gb10/hy4-flash/nvfp4/hy4_batch.cuh");
+    for needle in [
+        "for(unsigned base=0;base<rows;base+=256)",
+        "list[carry+prefix[t]]=r*slots+slot;",
+        "if(t==255)carry+=prefix[255];",
+        "list[0]=carry;",
+    ] {
+        assert!(
+            cuh.contains(needle),
+            "missing hy4_group_rows contract: {needle}"
+        );
+    }
+    let (experts, slots) = (8usize, 2usize);
+    for rows in [512usize, 1024] {
+        let ids: Vec<u32> = (0..rows)
+            .flat_map(|r| {
+                [
+                    ((r * 3 + 1) % experts) as u32,
+                    ((r * 3 + 4) % experts) as u32,
+                ]
+            })
+            .collect();
+        let mut groups = vec![0u32; experts * (rows + 1) + 1 + experts];
+        for e in 0..experts {
+            let (list_base, mut carry) = (e * (rows + 1), 0u32);
+            for base in (0..rows).step_by(256) {
+                let (mut prefix, mut chosen) = ([0u32; 256], [slots as u32; 256]);
+                for t in 0..256 {
+                    let r = base + t;
+                    if r < rows
+                        && let Some(s) = (0..slots).find(|&s| ids[r * slots + s] == e as u32)
+                    {
+                        chosen[t] = s as u32;
+                    }
+                    prefix[t] = u32::from(chosen[t] < slots as u32);
+                }
+                let mut d = 1usize;
+                while d < 256 {
+                    let prev = prefix;
+                    for t in d..256 {
+                        prefix[t] += prev[t - d];
+                    }
+                    d *= 2;
+                }
+                for t in 0..256 {
+                    if chosen[t] < slots as u32 {
+                        groups[list_base + (carry + prefix[t]) as usize] =
+                            ((base + t) * slots) as u32 + chosen[t];
+                    }
+                }
+                carry += prefix[255];
+            }
+            groups[list_base] = carry;
+        }
+        let total_grouped: usize = (0..experts).map(|e| groups[e * (rows + 1)] as usize).sum();
+        assert_eq!(total_grouped, rows * slots);
+        for r in 256..rows {
+            for s in 0..slots {
+                let b = (ids[r * slots + s] as usize) * (rows + 1);
+                assert!(groups[b + 1..=b + groups[b] as usize].contains(&((r * slots + s) as u32)));
+            }
+        }
+        let gpu = MockGpuBackend::new();
+        let c = config(0, 2);
+        let store = store(&gpu, &c, false);
+        let block = Hy4Ffn::load(&store, 1, &c, &gpu).unwrap();
+        let mut scratch = Hy4FfnScratch::new(&block, rows).unwrap();
+        assert!(
+            scratch.partials.0 - scratch.groups.0 >= ((c.num_experts * (rows + 2) + 1) * 4) as u64
+        );
+        let x = gpu.alloc(rows * c.hidden_size * 2).unwrap();
+        let out = gpu.alloc(rows * c.hidden_size * 2).unwrap();
+        let comm = Comm {
+            gpu: &gpu,
+            rank: 0,
+            calls: Mutex::new(vec![]),
+        };
+        block
+            .forward(x, out, rows as u32, &mut scratch, Some(&comm), 17)
+            .unwrap();
+        assert_eq!(
+            *comm.calls.lock().unwrap(),
+            [(rows * c.hidden_size * 2, 17, 9)]
+        );
+        let launches = gpu.launches_snapshot();
+        // Router (launch 0, k=32, float_out=1) stays on scalar hy4_batch_linear (15 args);
+        // latent down (launch 2, k=32) uses BF16 MMA (14 args); latent up (launch 8, k=16)
+        // falls back to scalar on K%32!=0 (15 args); group_rows/combine/norm cover all rows.
+        assert_eq!(
+            (launches[0].args, launches[0].grid[1]),
+            (15, (rows / 8) as u32)
+        );
+        assert_eq!(
+            (launches[2].args, launches[2].grid[1]),
+            (14, (rows / 64) as u32)
+        );
+        assert_eq!(
+            (launches[4].grid, launches[4].block),
+            ([c.num_experts as u32, 1, 1], [256, 1, 1])
+        );
+        assert_eq!(
+            (launches[7].grid[1], launches[8].args, launches[14].grid[0]),
+            (rows as u32, 15, rows as u32)
+        );
+    }
+}

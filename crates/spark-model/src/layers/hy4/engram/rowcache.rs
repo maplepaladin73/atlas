@@ -10,10 +10,12 @@
 
 use super::Hy4Engram;
 use anyhow::{Result, ensure};
-#[cfg(feature = "cuda")]
 
-/// Opt-in exact-row cache. Off preserves the existing mmap/device-resident
-/// table behavior bit-for-bit.
+/// Opt-in exact-row O_DIRECT cache (`=1` / `=true`). Default OFF while
+/// `ATLAS_HY4_ENGRAM_NVMAP` (host-page-cache mmap) is default ON: enabling
+/// `NgramRowCache` allocates `cuMemHostAlloc` pinned staging + `O_DIRECT`
+/// shard descriptors per layer, so it stays explicit opt-in until long-context
+/// cold-NVMe benchmarks graduate it over `nvmap`.
 pub(crate) const ENABLE_ENV: &str = "ATLAS_HY4_ENGRAM_ROW_CACHE";
 /// Slots per engram layer per rank. Each bf16 row is 192 B, so the default
 /// costs about 48 MiB per layer (192 MiB per rank across four layers).
@@ -25,7 +27,8 @@ pub(crate) fn enabled_from_env(value: Option<&str>) -> bool {
 }
 
 pub(crate) fn enabled() -> bool {
-    enabled_from_env(std::env::var(ENABLE_ENV).ok().as_deref())
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| enabled_from_env(std::env::var(ENABLE_ENV).ok().as_deref()))
 }
 
 pub(crate) fn slots_from_env(value: Option<&str>) -> Result<usize> {
@@ -97,12 +100,6 @@ pub(crate) fn open_table(
 /// stream-order proof that kernel completed — and only then ends the batch.
 /// This keeps at most one batch of pins outstanding per cache and preserves
 /// the single-batch pin model of `NgramRowCache`.
-#[cfg(feature = "cuda")]
-pub(crate) struct RowBatchGuard<'a> {
-    _marker: std::marker::PhantomData<&'a ()>,
-}
-
-#[cfg(not(feature = "cuda"))]
 pub(crate) struct RowBatchGuard<'a> {
     _marker: std::marker::PhantomData<&'a ()>,
 }

@@ -32,6 +32,58 @@ pub fn prefill_rows() -> usize {
     })
 }
 
+pub(crate) fn linear_mma_from_env(v: Option<&str>) -> bool {
+    v != Some("0")
+}
+
+/// `ATLAS_HY4_LINEAR_MMA`: tensor-core BF16/FP8 batch linear projections
+/// (`hy4_batch_linear_mma` / `hy4_batch_linear_bf16_mma[_bias]`). Graduated
+/// default ON (2026-11-29 GB10 TP2=2 audit); `ATLAS_HY4_LINEAR_MMA=0`
+/// restores the scalar `hy4_batch_linear` fallback for off-tests. Read once.
+pub(crate) fn linear_mma() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| linear_mma_from_env(std::env::var("ATLAS_HY4_LINEAR_MMA").ok().as_deref()))
+}
+
+pub(crate) fn expert_mma_from_env(v: Option<&str>) -> bool {
+    v != Some("0")
+}
+
+/// `ATLAS_HY4_EXPERT_MMA`: native-FP4 (`mxf4nvf4`) tensor-core expert FFN
+/// (`hy4_expert_quantize` + `hy4_batch_expert_mma`) for `rows >= 32`.
+/// Graduated default ON (2026-11-29 GB10 TP2=2 audit);
+/// `ATLAS_HY4_EXPERT_MMA=0` restores `hy4_batch_expert`. Read once.
+pub(crate) fn expert_mma() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| expert_mma_from_env(std::env::var("ATLAS_HY4_EXPERT_MMA").ok().as_deref()))
+}
+
+pub(crate) fn mla_mma_from_env(v: Option<&str>) -> bool {
+    v != Some("0")
+}
+
+/// `ATLAS_HY4_MLA_MMA`: tensor-core absorbed-MLA batch attention
+/// (`hy4_mla_batch_partial_mma`, heads <= 32, ~99 KiB dynamic smem).
+/// Graduated default ON (2026-11-29 GB10 TP2=2 audit);
+/// `ATLAS_HY4_MLA_MMA=0` restores scalar `hy4_mla_batch_partial`. Read once.
+pub(crate) fn mla_mma() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| mla_mma_from_env(std::env::var("ATLAS_HY4_MLA_MMA").ok().as_deref()))
+}
+
+pub(crate) fn router_mma_from_env(v: Option<&str>) -> bool {
+    v == Some("1")
+}
+
+/// `ATLAS_HY4_ROUTER_MMA`: opt-in tensor-core router GEMM (`float_out == 1`).
+/// Kept default OFF (`== "1"` only): FP32 accumulation order in the BF16 MMA
+/// kernel can flip top-k expert ties on near-equal router logits (Report P1 #5).
+/// Read once.
+pub(crate) fn router_mma() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| router_mma_from_env(std::env::var("ATLAS_HY4_ROUTER_MMA").ok().as_deref()))
+}
+
 pub(crate) fn gemm(
     gpu: &dyn GpuBackend,
     buffers: [DevicePtr; 4],
@@ -41,19 +93,17 @@ pub(crate) fn gemm(
 ) -> Result<()> {
     let [n, k, rows, heads, ..] = dimensions;
     let [kind, float_out] = flags;
-    // Tensor-core paths gated by ATLAS_HY4_LINEAR_MMA=1: fp8-e4m3 weights
-    // decode to bf16 in-kernel (numerics identical to the GEMV, bf16
-    // output only), and bf16 weights run mma directly. Requires K%32;
-    // crossover vs the GEMV is rows~32 on GB10 (kernel bench), so decode
-    // stays on the GEMV.
+    // Tensor-core paths (ATLAS_HY4_LINEAR_MMA, default on; =0 disables):
+    // fp8-e4m3 weights decode to bf16 in-kernel (numerics identical to the
+    // GEMV, bf16 output only), and bf16 weights run mma directly. Requires
+    // K%32; crossover vs the GEMV is rows~32 on GB10 (kernel bench), so
+    // decode stays on the GEMV.
     // The fp32 router GEMM (the only float_out==1 caller) stays on the
     // scalar GEMV by default because fp32 accumulation order flips top-k
     // expert ties (parity break). ATLAS_HY4_ROUTER_MMA=1 opts it into the
-    // same bf16 mma kernel with fp32 accumulate and fp32 logits output —
-    // top-k selection still reads fp32 logits, unchanged — accepting
-    // top-k drift for prefill speed evals.
-    let linear_mma = std::env::var("ATLAS_HY4_LINEAR_MMA").ok().as_deref() == Some("1");
-    let router_mma = std::env::var("ATLAS_HY4_ROUTER_MMA").ok().as_deref() == Some("1");
+    // same bf16 mma kernel with fp32 accumulate and fp32 logits output.
+    let linear_mma = linear_mma();
+    let router_mma = router_mma();
     let mma_fp8 = kind == 1 && float_out == 0 && linear_mma;
     let mma_bf16 = kind == 0 && float_out == 0 && linear_mma;
     let mma_router = kind == 0 && float_out == 1 && router_mma;
@@ -110,4 +160,29 @@ pub(crate) fn linear(
 ) -> Result<()> {
     let [n, k, rows] = dimensions;
     gemm(gpu, buffers, [n, k, rows, 1, 0, 0, k, n, k], flags, stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_mma_defaults_graduate_linear_expert_and_mla_while_keeping_router_opt_in() {
+        assert_eq!(prefill_rows(), 1024);
+        assert!(prefill_rows() >= 512 && prefill_rows() > MAX_ROWS);
+        for f in [linear_mma_from_env, expert_mma_from_env, mla_mma_from_env] {
+            assert!(f(None));
+            assert!(f(Some("1")));
+            assert!(f(Some("true")));
+            assert!(!f(Some("0")));
+        }
+        assert!(!router_mma_from_env(None));
+        assert!(!router_mma_from_env(Some("0")));
+        assert!(!router_mma_from_env(Some("true")));
+        assert!(router_mma_from_env(Some("1")));
+        assert!(linear_mma());
+        assert!(expert_mma());
+        assert!(mla_mma());
+        assert!(!router_mma());
+    }
 }
