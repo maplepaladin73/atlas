@@ -7,7 +7,7 @@ use spark_runtime::{
 };
 
 pub const MAX_ROWS: usize = 256;
-pub const SWA_TILE_ROWS: usize = 64;
+pub const SWA_TILE_ROWS: usize = 256;
 pub const DSA_TILE_ROWS: usize = 64;
 pub const VERIFY_TILE_ROWS: usize = 8;
 
@@ -72,6 +72,14 @@ pub(crate) fn mla_mma_from_env(v: Option<&str>) -> bool {
 pub(crate) fn mla_mma() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| mla_mma_from_env(std::env::var("ATLAS_HY4_MLA_MMA").ok().as_deref()))
+}
+
+/// `ATLAS_HY4_MLA_SWA_MULTIROW`: fused 2-query-row SWA tensor-core MLA
+/// (`hy4_mla_swa_r2_smem_mma`, 82.3 KiB dynamic smem), halving global K reads
+/// across adjacent query rows and fusing `hy4_mla_batch_merge` on all 30 SWA
+/// layers. Default ON (`!= "0"`).
+pub(crate) fn mla_swa_multirow() -> bool {
+    std::env::var("ATLAS_HY4_MLA_SWA_MULTIROW").ok().as_deref() != Some("0")
 }
 
 pub(crate) fn router_mma_from_env(v: Option<&str>) -> bool {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{AttentionCache, Hy4Attention};
+use super::{AttentionCache, Hy4Attention, kernels::INDEX_KEYS};
 use crate::layers::hy4::batch::{self, MAX_ROWS};
 use crate::layers::hy4::timing;
 use anyhow::{Result, ensure};
@@ -10,7 +10,6 @@ use spark_runtime::{gpu::DevicePtr, kernel_args::KernelLaunch};
 pub(super) const CAUSAL_ROWS: usize = batch::VERIFY_TILE_ROWS;
 #[cfg(test)]
 pub(super) const INDEXED_TILE_ROWS: usize = batch::DSA_TILE_ROWS; // DSA layers: non-circular paged cache
-const INDEX_KEYS: usize = 2048;
 
 pub(super) fn causal_rows(window: Option<usize>, slots: usize) -> usize {
     window.map_or_else(batch::dsa_tile_rows, |w| {
@@ -399,61 +398,21 @@ impl AttentionCache<'_, '_> {
             let splits = count.div_ceil(128);
             let mla = timing::span("latent_attention", stream)?;
             // ATLAS_HY4_MLA_MMA (default on; =0 disables): tensor-core MLA,
-            // heads <= 32, ~99KB dynamic smem. Keep MLA MMA off sub-32-row
-            // VERIFY batches when expert MMA is active (Step 1 draft guard).
+            // heads <= 32. Keep MLA MMA off sub-32-row VERIFY batches when
+            // expert MMA is active (Step 1 draft guard).
             let mla_mma = a.heads <= 32 && batch::mla_mma() && !(batch::expert_mma() && rows < 32);
-            let (mla_kernel, mla_grid, mla_smem) = if mla_mma {
-                (
-                    "hy4_mla_batch_partial_mma",
-                    [
-                        splits as u32,
-                        (end - first) as u32,
-                        a.heads.div_ceil(16) as u32,
-                    ],
-                    100544,
-                )
-            } else {
-                (
-                    "hy4_mla_batch_partial",
-                    [a.heads as u32, splits as u32, (end - first) as u32],
-                    0,
-                )
-            };
-            KernelLaunch::new(gpu, gpu.op_cache().kernel(gpu, "hy4_mla", mla_kernel)?)
-                .grid(mla_grid)
-                .block([256, 1, 1])
-                .shared_mem(mla_smem)
-                .arg_ptr(b.absorbed.offset(first * a.heads * 576 * 2))
-                .arg_ptr(self.latent)
-                .arg_ptr(self.table)
-                .arg_ptr(if a.window.is_some() {
-                    DevicePtr::NULL
-                } else {
-                    b.indices
-                })
-                .arg_ptr(b.softmax_parts)
-                .arg_u32(start_position as u32)
-                .arg_u32(self.layout.page_size as u32)
-                .arg_u32(self.layout.table.len() as u32)
-                .arg_u32(a.window.unwrap_or(0) as u32)
-                .arg_u32(count as u32)
-                .arg_u32(splits as u32)
-                .arg_u32(a.heads as u32)
-                .arg_u32(INDEX_KEYS as u32)
-                .launch(stream)?;
-            KernelLaunch::new(
-                gpu,
-                gpu.op_cache()
-                    .kernel(gpu, "hy4_mla", "hy4_mla_batch_merge")?,
-            )
-            .grid([a.heads as u32, (end - first) as u32, 1])
-            .block([256, 1, 1])
-            .arg_ptr(b.softmax_parts)
-            .arg_ptr(a.sink)
-            .arg_ptr(b.latent.offset(first * a.heads * 512 * 2))
-            .arg_u32(splits as u32)
-            .arg_u32(a.heads as u32)
-            .launch(stream)?;
+            self.launch_tile_mla(
+                b.absorbed.offset(first * a.heads * 576 * 2),
+                b.indices,
+                b.softmax_parts,
+                b.latent.offset(first * a.heads * 512 * 2),
+                end - first,
+                start_position,
+                count,
+                splits,
+                mla_mma,
+                stream,
+            )?;
             drop(mla);
         }
         a.batch_linear(
