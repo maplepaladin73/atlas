@@ -8,8 +8,11 @@ pub(crate) fn validate(args: &cli::ServeArgs) -> Result<()> {
         "HY4 DFly requires --tp-size=2 and --world-size=2"
     );
     anyhow::ensure!(
-        !args.dfly_speculative || (args.max_batch_size == 1 && args.max_num_seqs == 1),
-        "HY4 DFly requires --max-batch-size=1 and --max-num-seqs=1"
+        !args.dfly_speculative
+            || ((1..=4).contains(&args.max_batch_size)
+                && (1..=4).contains(&args.max_num_seqs)
+                && args.max_batch_size <= args.max_num_seqs),
+        "HY4 DFly requires --max-batch-size and --max-num-seqs in 1..=4 with max_batch_size <= max_num_seqs"
     );
     anyhow::ensure!(
         !args.self_speculative && !args.speculative && !args.dflash,
@@ -122,6 +125,19 @@ mod tests {
                 .is_err()
             );
         }
+        for (bs, ns) in [("1", "1"), ("2", "2"), ("4", "4"), ("1", "4")] {
+            assert!(
+                validate(&dfly_args(&[
+                    "--dfly-speculative",
+                    "--num-drafts=5",
+                    "--max-batch-size",
+                    bs,
+                    "--max-num-seqs",
+                    ns,
+                ]))
+                .is_ok()
+            );
+        }
         assert!(validate(&dfly_args(&["--dfly-speculative", "--num-drafts=5"])).is_err());
         assert!(
             validate(&dfly_args(&[
@@ -136,8 +152,8 @@ mod tests {
             validate(&dfly_args(&[
                 "--dfly-speculative",
                 "--num-drafts=5",
-                "--max-batch-size=1",
-                "--max-num-seqs=2"
+                "--max-batch-size=5",
+                "--max-num-seqs=5"
             ]))
             .is_err()
         );

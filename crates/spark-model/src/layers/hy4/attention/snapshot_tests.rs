@@ -94,3 +94,24 @@ fn dfly_alias_requires_live_contiguous_dsa_cache_on_its_stream() {
         }
     }
 }
+
+#[test]
+fn elastic_dsa_cache_starts_at_16k_grows_on_demand_and_frees_prior_buffers() {
+    let gpu = MockGpuBackend::new();
+    let mut c = config(0, 1);
+    c.max_position_embeddings = 262_144;
+    let store = store(&gpu, &c, 0);
+    let a = Hy4Attention::load(&store, 0, &c, &gpu).unwrap();
+    let mut cache = AttentionCache::new(&a, 262_144, 16).unwrap();
+    assert_eq!(cache.max_tokens, 262_144);
+    assert_eq!(cache.allocated_tokens, 16_384);
+    assert_eq!(cache.latent_bytes, 16_384 * 576 * 2);
+    cache.len = 16_384;
+    cache.stream = Some(7);
+    let allocs_before = gpu.alloc_count();
+    cache.ensure_tokens(20_000, 7).unwrap();
+    assert_eq!(cache.allocated_tokens, 32_768);
+    assert_eq!(cache.latent_bytes, 32_768 * 576 * 2);
+    assert_eq!(gpu.alloc_count(), allocs_before);
+    assert_eq!(gpu.invalid_free_count(), 0);
+}

@@ -1270,8 +1270,8 @@ pub fn run(
                     }
                 }
             } else {
-                // Batch decode (no MTP). Clear stale drafts when transitioning out of MTP mode.
-                if use_mtp {
+                // Batch decode (no MTP/spec). Clear stale drafts when transitioning out of speculative mode.
+                if use_mtp || use_self_speculative || use_ngram_speculative {
                     for a in active.iter_mut() {
                         a.pending_drafts.clear();
                         a.pending_draft_conf.clear();
@@ -1280,7 +1280,7 @@ pub fn run(
                     // live-state restore runs async on the secondary stream;
                     // order it before this decode reads h_state/conv_state
                     // (GPU-side event wait, zero CPU cost).
-                    if let Err(e) = model.sync_secondary() {
+                    if use_mtp && let Err(e) = model.sync_secondary() {
                         tracing::error!("mtp→decode sync_secondary: {e:#}");
                     }
                 }

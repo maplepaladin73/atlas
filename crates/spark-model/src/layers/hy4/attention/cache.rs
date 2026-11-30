@@ -19,6 +19,7 @@ pub struct AttentionCache<'layer, 'gpu> {
     pub(super) latent_bytes: usize,
     pub(super) pool_bytes: usize,
     pub(super) max_tokens: usize,
+    pub(super) allocated_tokens: usize,
     pub(super) len: usize,
     pub(super) first_group_position: Option<[i64; 3]>,
     pub(super) stream: Option<u64>,
@@ -48,6 +49,8 @@ pub(super) struct Scratch {
     pub indices: DevicePtr,
 }
 
+const ELASTIC_INIT_TOKENS: usize = 16384;
+
 impl<'layer, 'gpu> AttentionCache<'layer, 'gpu> {
     pub fn new(
         layer: &'layer Hy4Attention<'gpu>,
@@ -69,6 +72,16 @@ impl<'layer, 'gpu> AttentionCache<'layer, 'gpu> {
             ),
             None => max_tokens.div_ceil(page_size),
         };
+        let allocated_tokens = if layer.window.is_some() || max_tokens <= ELASTIC_INIT_TOKENS {
+            max_tokens
+        } else {
+            ELASTIC_INIT_TOKENS.max(page_size)
+        };
+        let init_pages = if layer.window.is_some() {
+            pages
+        } else {
+            allocated_tokens.div_ceil(page_size)
+        };
         let layout = PagedLayout {
             page_size,
             physical_pages: pages,
@@ -81,19 +94,20 @@ impl<'layer, 'gpu> AttentionCache<'layer, 'gpu> {
                 .flat_map(u32::to_le_bytes)
                 .collect::<Vec<_>>(),
         )?;
-        let latent_bytes = pages
+        let latent_bytes = init_pages
             .checked_mul(page_size)
             .and_then(|n| n.checked_mul(576 * 2))
             .ok_or_else(|| anyhow::anyhow!("Hy4 cache byte overflow"))?;
         let latent = memory.alloc(latent_bytes)?;
         let (pool_table, pool, pool_bytes, tail) = if layer.index.is_some() {
             let pool_pages = max_tokens.div_ceil(4).div_ceil(64);
+            let init_pool_pages = allocated_tokens.div_ceil(4).div_ceil(64);
             let table = memory.upload(
                 &(0..pool_pages as u32)
                     .flat_map(u32::to_le_bytes)
                     .collect::<Vec<_>>(),
             )?;
-            let bytes = pool_pages * 8448;
+            let bytes = init_pool_pages * 8448;
             (
                 table,
                 memory.alloc(bytes)?,
@@ -171,6 +185,7 @@ impl<'layer, 'gpu> AttentionCache<'layer, 'gpu> {
             latent_bytes,
             pool_bytes,
             max_tokens,
+            allocated_tokens,
             len: 0,
             first_group_position: None,
             stream: None,
@@ -182,6 +197,60 @@ impl<'layer, 'gpu> AttentionCache<'layer, 'gpu> {
     }
     pub fn committed_len(&self) -> usize {
         self.len
+    }
+    pub(super) fn ensure_tokens(&mut self, needed: usize, stream: u64) -> Result<()> {
+        if self.layer.window.is_some() || needed <= self.allocated_tokens {
+            return Ok(());
+        }
+        let page_size = self.layout.page_size;
+        let new_tokens = needed
+            .next_power_of_two()
+            .max(ELASTIC_INIT_TOKENS)
+            .min(self.max_tokens);
+        let new_pages = new_tokens.div_ceil(page_size);
+        let new_latent_bytes = new_pages
+            .checked_mul(page_size)
+            .and_then(|n| n.checked_mul(576 * 2))
+            .ok_or_else(|| anyhow::anyhow!("Hy4 cache byte overflow"))?;
+        let gpu = self.layer.memory.gpu;
+        let old_latent = self.latent;
+        let new_latent = self._memory.alloc(new_latent_bytes)?;
+        let committed_latent = self
+            .len
+            .div_ceil(page_size)
+            .saturating_mul(page_size)
+            .saturating_mul(576 * 2)
+            .min(self.latent_bytes);
+        if committed_latent > 0 {
+            gpu.copy_d2d_async(old_latent, new_latent, committed_latent, stream)?;
+        }
+        self.latent = new_latent;
+        self.latent_bytes = new_latent_bytes;
+        let mut old_pool = DevicePtr::NULL;
+        if self.pool_bytes > 0 {
+            old_pool = self.pool;
+            let new_pool_pages = new_tokens.div_ceil(4).div_ceil(64);
+            let new_pool_bytes = new_pool_pages * 8448;
+            let new_pool = self._memory.alloc(new_pool_bytes)?;
+            let committed_pool = (self.len / 4)
+                .div_ceil(64)
+                .saturating_mul(8448)
+                .min(self.pool_bytes);
+            if committed_pool > 0 {
+                gpu.copy_d2d_async(old_pool, new_pool, committed_pool, stream)?;
+            }
+            self.pool = new_pool;
+            self.pool_bytes = new_pool_bytes;
+        }
+        if committed_latent > 0 {
+            gpu.synchronize(stream)?;
+        }
+        self._memory.free(old_latent)?;
+        if !old_pool.is_null() {
+            self._memory.free(old_pool)?;
+        }
+        self.allocated_tokens = new_tokens;
+        Ok(())
     }
     /// Drain the bound compute stream first. A failed free can be retried.
     pub fn release(&mut self) -> Result<()> {
@@ -247,12 +316,14 @@ impl<'layer, 'gpu> AttentionCache<'layer, 'gpu> {
         );
         let gpu = self.layer.memory.gpu;
         if committed_only {
+            self.ensure_tokens(source.len, stream)?;
             let pages = source.len.div_ceil(self.layout.page_size);
             let latent_bytes = pages
                 .checked_mul(self.layout.page_size)
                 .and_then(|n| n.checked_mul(576 * 2))
                 .ok_or_else(|| anyhow::anyhow!("Hy4 snapshot byte overflow"))?
-                .min(self.latent_bytes);
+                .min(self.latent_bytes)
+                .min(source.latent_bytes);
             if latent_bytes > 0 {
                 gpu.copy_d2d_async(source.latent, self.latent, latent_bytes, stream)?;
             }
@@ -261,7 +332,8 @@ impl<'layer, 'gpu> AttentionCache<'layer, 'gpu> {
                     .div_ceil(64)
                     .checked_mul(8448)
                     .ok_or_else(|| anyhow::anyhow!("Hy4 snapshot pool overflow"))?
-                    .min(self.pool_bytes);
+                    .min(self.pool_bytes)
+                    .min(source.pool_bytes);
                 if pool_bytes > 0 {
                     gpu.copy_d2d_async(source.pool, self.pool, pool_bytes, stream)?;
                 }
@@ -274,9 +346,12 @@ impl<'layer, 'gpu> AttentionCache<'layer, 'gpu> {
                 )?;
             }
         } else {
-            gpu.copy_d2d_async(source.latent, self.latent, self.latent_bytes, stream)?;
+            self.ensure_tokens(source.allocated_tokens, stream)?;
+            let latent_bytes = self.latent_bytes.min(source.latent_bytes);
+            gpu.copy_d2d_async(source.latent, self.latent, latent_bytes, stream)?;
             if self.pool_bytes > 0 {
-                gpu.copy_d2d_async(source.pool, self.pool, self.pool_bytes, stream)?;
+                let pool_bytes = self.pool_bytes.min(source.pool_bytes);
+                gpu.copy_d2d_async(source.pool, self.pool, pool_bytes, stream)?;
                 gpu.copy_d2d_async(source.tail, self.tail, 4 * 128 * 2, stream)?;
             }
         }
