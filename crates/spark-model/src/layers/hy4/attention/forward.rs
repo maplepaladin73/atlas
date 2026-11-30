@@ -162,29 +162,48 @@ impl AttentionCache<'_, '_> {
         };
         let splits = count.div_ceil(128);
         let phase = timing::span("attn_latent", stream)?;
-        KernelLaunch::new(gpu, a.kernels.attention)
-            .grid([a.heads as u32, splits as u32, 1])
-            .block([256, 1, 1])
-            .arg_ptr(s.absorbed)
-            .arg_ptr(self.latent)
-            .arg_ptr(self.table)
-            .arg_ptr(indices)
-            .arg_ptr(s.softmax_parts)
-            .arg_u32(self.len as u32)
-            .arg_u32(self.layout.page_size as u32)
-            .arg_u32(self.layout.table.len() as u32)
-            .arg_u32(a.window.unwrap_or(0) as u32)
-            .arg_u32(count as u32)
-            .arg_u32(splits as u32)
-            .launch(stream)?;
-        KernelLaunch::new(gpu, a.kernels.merge)
-            .grid([a.heads as u32, 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(s.softmax_parts)
-            .arg_ptr(a.sink)
-            .arg_ptr(s.latent_out)
-            .arg_u32(splits as u32)
-            .launch(stream)?;
+        let decode_mma = a.heads >= 16
+            && a.heads <= 32
+            && crate::layers::hy4::batch::mla_mma()
+            && crate::layers::hy4::batch::mla_decode_mma();
+        if decode_mma {
+            self.launch_tile_mla(
+                s.absorbed,
+                indices,
+                s.softmax_parts,
+                s.latent_out,
+                1,
+                self.len,
+                count,
+                splits,
+                true,
+                stream,
+            )?;
+        } else {
+            KernelLaunch::new(gpu, a.kernels.attention)
+                .grid([a.heads as u32, splits as u32, 1])
+                .block([256, 1, 1])
+                .arg_ptr(s.absorbed)
+                .arg_ptr(self.latent)
+                .arg_ptr(self.table)
+                .arg_ptr(indices)
+                .arg_ptr(s.softmax_parts)
+                .arg_u32(self.len as u32)
+                .arg_u32(self.layout.page_size as u32)
+                .arg_u32(self.layout.table.len() as u32)
+                .arg_u32(a.window.unwrap_or(0) as u32)
+                .arg_u32(count as u32)
+                .arg_u32(splits as u32)
+                .launch(stream)?;
+            KernelLaunch::new(gpu, a.kernels.merge)
+                .grid([a.heads as u32, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(s.softmax_parts)
+                .arg_ptr(a.sink)
+                .arg_ptr(s.latent_out)
+                .arg_u32(splits as u32)
+                .launch(stream)?;
+        }
         drop(phase);
         let phase = timing::span("attn_value_extract", stream)?;
         a.gemv(s.latent_out, a.wv, s.values, [256, 512, 512, 256], stream)?;

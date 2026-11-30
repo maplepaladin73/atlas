@@ -283,7 +283,7 @@ impl AttentionCache<'_, '_> {
         if groups_max > 1 {
             let _phase = timing::span("dsa_score", stream)?;
             KernelLaunch::new(gpu, a.kernels.score_batch)
-                .grid([groups_max as u32, rows as u32, 1])
+                .grid([groups_max as u32, rows.div_ceil(8) as u32, 1])
                 .block([256, 1, 1])
                 .arg_ptr(quant)
                 .arg_ptr(scales)

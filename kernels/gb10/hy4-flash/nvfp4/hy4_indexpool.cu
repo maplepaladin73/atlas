@@ -256,44 +256,68 @@ extern "C" __global__ void hy4_fwht_batch(const __nv_bfloat16* input, uint8_t* o
     output[base+h*128+d]=q.__x;
 }
 
-// Batched index scoring: block (g, row) computes one group score for one row.
-// Identical math to hy4_index_scores; row r uses len = groups_base + r.
+// Batched index scoring: block (g, r_tile) computes group g's score across up
+// to 8 consecutive query rows (r = r0 .. r0 + 7). The pool key[128] (E4M3) and
+// key_scale are loaded and unpacked to FP32 registers once per thread and
+// reused across all 8 query rows and all head iterations, cutting global pool
+// memory reads by 8x and FP8-to-FP32 conversions by 64x while preserving the
+// exact per-(row, warp) FP32 reduction order of hy4_index_scores.
 extern "C" __global__ void hy4_index_scores_batch(const uint8_t* query,
     const float* q_scale, const __nv_bfloat16* weights, const uint8_t* pool,
     const unsigned* table, float* scores, unsigned groups_base, unsigned heads,
     unsigned max_groups, unsigned rows) {
-    unsigned g=blockIdx.x,r=blockIdx.y;
-    if (r>=rows) return;
-    unsigned groups=(groups_base+r)/4;
-    if (g>=groups) return;
+    unsigned g=blockIdx.x,r0=blockIdx.y*8;
+    if (r0>=rows) return;
+    unsigned r_count=min(8u,rows-r0);
+    unsigned max_len=groups_base+r0+r_count-1;
+    if (g>=max_len/4) return;
     unsigned tid=threadIdx.x,lane=tid%32,warp=tid/32;
-    size_t rbase=(size_t)r*heads;
-    const uint8_t* q=query+rbase*128;
-    const float* qs=q_scale+rbase;
-    const __nv_bfloat16* hw=weights+rbase;
     unsigned physical=table[g/64],rowg=g%64;
     const uint8_t* key=pool+(size_t)physical*8448+rowg*128;
     float key_scale=*(const float*)(pool+(size_t)physical*8448+8192+rowg*4);
-    __shared__ float sums[8];
-    float sum=0.f;
-    for (unsigned h=warp;h<heads;h+=8) {
-        float dot=0.f;
-        unsigned qv=*(const unsigned*)(q+h*128+lane*4);
-        unsigned kv=*(const unsigned*)(key+lane*4);
-        #pragma unroll
-        for (unsigned d=0;d<4;++d) {
-            __nv_fp8_e4m3 qq,k;qq.__x=(qv>>(8*d))&255;k.__x=(kv>>(8*d))&255;
-            dot+=(float)qq*(float)k;
-        }
-        for (unsigned offset=16;offset;offset>>=1) dot+=__shfl_down_sync(0xffffffff,dot,offset);
-        if (lane==0) sum+=(float)hw[h]*qs[h]*key_scale*fmaxf(0.f,dot);
+    unsigned kv=*(const unsigned*)(key+lane*4);
+    float k0,k1,k2,k3;
+    {
+        __nv_fp8_e4m3 fk0,fk1,fk2,fk3;
+        fk0.__x=kv&255;fk1.__x=(kv>>8)&255;fk2.__x=(kv>>16)&255;fk3.__x=(kv>>24)&255;
+        k0=(float)fk0;k1=(float)fk1;k2=(float)fk2;k3=(float)fk3;
     }
-    if (lane==0) sums[warp]=sum;
+    __shared__ float sums[8][8];
+    float sum[8]={0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+    for (unsigned h=warp;h<heads;h+=8) {
+        #pragma unroll
+        for (unsigned j=0;j<8;++j) {
+            if (j<r_count) {
+                unsigned r=r0+j;
+                if (g<(groups_base+r)/4) {
+                    size_t rbase=(size_t)r*heads;
+                    unsigned qv=*(const unsigned*)(query+(rbase+h)*128+lane*4);
+                    __nv_fp8_e4m3 fq0,fq1,fq2,fq3;
+                    fq0.__x=qv&255;fq1.__x=(qv>>8)&255;fq2.__x=(qv>>16)&255;fq3.__x=(qv>>24)&255;
+                    float dot=(float)fq0*k0+(float)fq1*k1+(float)fq2*k2+(float)fq3*k3;
+                    for (unsigned offset=16;offset;offset>>=1)
+                        dot+=__shfl_down_sync(0xffffffff,dot,offset);
+                    if (lane==0) {
+                        float hw=(float)weights[rbase+h];
+                        float qs=q_scale[rbase+h];
+                        sum[j]+=hw*qs*key_scale*fmaxf(0.f,dot);
+                    }
+                }
+            }
+        }
+    }
+    if (lane==0) {
+        #pragma unroll
+        for (unsigned j=0;j<8;++j) sums[j][warp]=sum[j];
+    }
     __syncthreads();
-    if (tid==0) {
-        float total=0.f;
-        for (unsigned i=0;i<8;i++) total+=sums[i];
-        scores[(size_t)r*max_groups+g]=total*rsqrtf((float)heads*128.f);
+    if (tid<r_count) {
+        unsigned r=r0+tid;
+        if (g<(groups_base+r)/4) {
+            float total=0.f;
+            for (unsigned i=0;i<8;i++) total+=sums[tid][i];
+            scores[(size_t)r*max_groups+g]=total*rsqrtf((float)heads*128.f);
+        }
     }
 }
 
