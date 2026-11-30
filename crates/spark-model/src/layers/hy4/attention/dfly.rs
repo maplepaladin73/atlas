@@ -19,6 +19,7 @@ impl AttentionCache<'_, '_> {
                 && self.layout.table.iter().enumerate().all(|(i, p)| i == *p),
             "DFly requires contiguous DSA target cache storage"
         );
+        self.ensure_tokens(self.len.saturating_add(8).min(self.max_tokens), stream)?;
         Ok(TargetCache {
             latent: self.latent,
             indices: self.scratch.indices,

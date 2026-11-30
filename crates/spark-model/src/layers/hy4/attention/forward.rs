@@ -57,6 +57,7 @@ impl AttentionCache<'_, '_> {
             None
         };
         self.stream = Some(stream);
+        self.ensure_tokens(self.len + positions.len(), stream)?;
         if positions.len() > 1 {
             let chunk_rows = crate::layers::hy4::batch::attn_chunk_rows(self.prefix_capturing());
             for (i, chunk) in positions.chunks(chunk_rows).enumerate() {
