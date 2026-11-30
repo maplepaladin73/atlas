@@ -91,6 +91,20 @@ pub(crate) fn mla_dsa_fused() -> bool {
     std::env::var("ATLAS_HY4_MLA_DSA_FUSED").ok().as_deref() == Some("1")
 }
 
+/// `ATLAS_HY4_MLA_DECODE_MMA`: routes single-row decode (`forward_one`) through
+/// tensor-core MLA (`hy4_mla_swa_r2_smem_mma` / `hy4_mla_batch_partial_mma`)
+/// when `heads >= 16`, reading KV once per split instead of 16x across heads.
+/// Default ON (`!= "0"`).
+pub(crate) fn mla_decode_mma() -> bool {
+    std::env::var("ATLAS_HY4_MLA_DECODE_MMA").ok().as_deref() != Some("0")
+}
+
+/// `ATLAS_HY4_MLA_VERIFY_MMA`: opt-in tensor-core MLA on sub-32-row `VERIFY`
+/// batches when `heads >= 16`. Default OFF (`== "1"`) pending A/B verification.
+pub(crate) fn mla_verify_mma() -> bool {
+    std::env::var("ATLAS_HY4_MLA_VERIFY_MMA").ok().as_deref() == Some("1")
+}
+
 pub(crate) fn router_mma_from_env(v: Option<&str>) -> bool {
     v == Some("1")
 }

@@ -999,42 +999,27 @@ pub fn run(
                 );
             }
             if use_ngram_speculative
-                && active.len() == 1
-                && spec_step::admission::ngram(
-                    &active[0],
-                    spec_slots_covered,
-                    verify_ctx_limit_batched,
-                )
+                && (active.len() == 1 || model.eager_prompt_lookup())
+                && active.iter().all(|a| {
+                    spec_step::admission::ngram(a, spec_slots_covered, verify_ctx_limit_batched)
+                })
             {
-                // N-gram speculative: CPU proposer + CUDA-graphed K=2 verify.
+                // N-gram / DFly speculative: CPU proposer + graphed K=2 verify
+                // (single-seq) or per-slot DFly eager verify across active[0..C].
                 if let Some(ref mut proposer) = ngram_proposer {
-                    // Same accept accounting the serial and verify arms do.
-                    // WITHOUT this the lane is invisible to `a.mtp_acct`, so
-                    // the per-request Done line reports `serial=0.00 mtp=0.00
-                    // p1=0.000 mean_na=0.000 tok_step=1.000` no matter what
-                    // the lane actually accepted — the zero is the DEFAULT of
-                    // an un-fed counter, not a measurement. That vacuous line
-                    // is what made the 2026-09-15 nvidia pack read "engages,
-                    // accepts ~nothing" while the lane's own debug lines
-                    // showed na=1 on 93 of 143 proposals (jobqueue 074). It
-                    // is raw verify telemetry. Completion usage separately
-                    // counts accepted draft tokens retained by emission.
-                    //
-                    // Deliberately NOT `mtp_accept_debug::record`: that
-                    // histogram steers `adaptive_rung`'s MTP dispatch width,
-                    // and mixing n-gram verifies into it would steer one
-                    // lane's regime from the other's statistics.
-                    let seq_len_before = active[0].seq.seq_len;
-                    step_ngram(
-                        &*model,
-                        &mut active,
-                        &sched,
-                        proposer,
-                        adaptive_sampling,
-                        &verify_ctx,
-                    );
-                    let emitted = active[0].seq.seq_len.saturating_sub(seq_len_before);
-                    active[0].mtp_acct.record_verify_emitted(emitted);
+                    for i in 0..active.len() {
+                        let seq_len_before = active[i].seq.seq_len;
+                        step_ngram(
+                            &*model,
+                            &mut active[i..=i],
+                            &sched,
+                            proposer,
+                            adaptive_sampling,
+                            &verify_ctx,
+                        );
+                        let emitted = active[i].seq.seq_len.saturating_sub(seq_len_before);
+                        active[i].mtp_acct.record_verify_emitted(emitted);
+                    }
                 }
             } else if use_self_speculative
                 && active.len() == 1

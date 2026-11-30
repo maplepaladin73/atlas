@@ -168,6 +168,7 @@ pub fn step_ngram(
                 }
             }
         }
+        a.last_token_time = Instant::now();
         // If no proposal: next iteration will be another bootstrap (regular decode)
     }
 }
@@ -379,6 +380,7 @@ pub fn step_ngram_verify(
     if !chain.is_empty() {
         a.pending_drafts = chain;
     }
+    a.last_token_time = Instant::now();
 
     tracing::debug!(
         "NGRAM detail: drafts={:?} v={:?} na={} seq_len={}",

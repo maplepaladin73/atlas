@@ -399,8 +399,11 @@ impl AttentionCache<'_, '_> {
             let mla = timing::span("latent_attention", stream)?;
             // ATLAS_HY4_MLA_MMA (default on; =0 disables): tensor-core MLA,
             // heads <= 32. Keep MLA MMA off sub-32-row VERIFY batches when
-            // expert MMA is active (Step 1 draft guard).
-            let mla_mma = a.heads <= 32 && batch::mla_mma() && !(batch::expert_mma() && rows < 32);
+            // expert MMA is active unless ATLAS_HY4_MLA_VERIFY_MMA=1 is set.
+            let mla_mma = a.heads <= 32
+                && batch::mla_mma()
+                && (!(batch::expert_mma() && rows < 32)
+                    || (a.heads >= 16 && batch::mla_verify_mma()));
             self.launch_tile_mla(
                 b.absorbed.offset(first * a.heads * 576 * 2),
                 b.indices,
