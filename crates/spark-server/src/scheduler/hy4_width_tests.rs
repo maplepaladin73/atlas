@@ -67,3 +67,17 @@ fn width_respects_cap_and_lanes() {
     // Sharing the fixed cost across lanes never narrows the choice.
     assert!(choose_width(&survival, 7, 4) >= choose_width(&survival, 7, 1) - 1);
 }
+
+#[test]
+fn measured_cost_prior_narrows_low_survival_prose_to_width_two() {
+    let mut survival = DraftSurvival::default();
+    for _ in 0..10 {
+        for accepted in [0, 1, 0, 1, 0, 2] {
+            survival.record(5, accepted);
+        }
+    }
+    assert_eq!(
+        best_width_for_cost(&survival, 5, 1, PRIOR_BASE_MS, PRIOR_ROW_MS),
+        2
+    );
+}

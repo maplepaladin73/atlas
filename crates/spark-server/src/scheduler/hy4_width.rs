@@ -15,7 +15,8 @@
 //! The cost model is measured online rather than guessed: a decayed
 //! least-squares fit of verify-step milliseconds over verify rows, fed by
 //! the scheduler's own per-step timing (`verify_us`), seeded with a prior of
-//! 80 ms + 3 ms/row that the live samples replace within a few dozen
+//! 55 ms + 7.4 ms/row measured on the production TP2 pair (2026-12-01
+//! prose width sweep) and replaced by live samples within a few dozen
 //! verifies. Solo steps fit the whole pass; batched steps fit the joint
 //! pass once (total rows), and each lane's width is then scored against its
 //! cost share — the fixed part divided across the lanes sharing the pass.
@@ -54,9 +55,9 @@ fn log_enabled() -> bool {
 }
 
 /// Decayed least-squares fit of verify milliseconds over verify rows.
-/// Seeded with a prior of 80 ms fixed + 3 ms/row (consistent with the
-/// solo six-row verifies measured at 97–108 ms on the TP2 pair); live
-/// samples replace the prior within a few dozen verifies at decay 0.98.
+/// Seeded with a prior of 55 ms fixed + 7.4 ms/row, the timing-off TP2
+/// production fit measured across widths 1–5 on 2026-12-01; live samples
+/// replace the prior within a few dozen verifies at decay 0.98.
 struct CostFit {
     w: f64,
     sx: f64,
@@ -66,8 +67,8 @@ struct CostFit {
 }
 
 const DECAY: f64 = 0.98;
-const PRIOR_BASE_MS: f64 = 80.0;
-const PRIOR_ROW_MS: f64 = 3.0;
+const PRIOR_BASE_MS: f64 = 55.0;
+const PRIOR_ROW_MS: f64 = 7.4;
 
 impl CostFit {
     fn seeded() -> Self {
@@ -144,6 +145,24 @@ pub(crate) fn choose_width(survival: &DraftSurvival, max_width: usize, lanes: us
         return cap;
     }
     let (base, row_ms) = fit().lock().unwrap().coefficients();
+    let best = best_width_for_cost(survival, cap, lanes, base, row_ms);
+    if log_enabled() {
+        tracing::info!(
+            "HY4 width: chose {best}/{cap} lanes={lanes:.0} base={base:.1} row_ms={row_ms:.2} \
+             expected={:.2}",
+            survival.expected(best)
+        );
+    }
+    best
+}
+
+fn best_width_for_cost(
+    survival: &DraftSurvival,
+    cap: usize,
+    lanes: usize,
+    base: f64,
+    row_ms: f64,
+) -> usize {
     let lanes = lanes.max(1) as f64;
     let mut best = 1usize;
     let mut best_score = f64::MIN;
@@ -154,13 +173,6 @@ pub(crate) fn choose_width(survival: &DraftSurvival, max_width: usize, lanes: us
             best_score = score;
             best = w;
         }
-    }
-    if log_enabled() {
-        tracing::info!(
-            "HY4 width: chose {best}/{cap} lanes={lanes:.0} base={base:.1} row_ms={row_ms:.2} \
-             expected={:.2}",
-            survival.expected(best)
-        );
     }
     best
 }
