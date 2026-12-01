@@ -20,6 +20,10 @@ mod tests;
 
 const H: usize = 3072;
 const ROWS: usize = 9;
+/// Lanes the batched multi-sequence draft (`draft_multi`) packs into one
+/// pass; the scratch is sized for this many lanes up front so batching
+/// never allocates. Matches the HY4 serving cap of four sequences.
+pub const LANES: usize = 4;
 pub const TARGET_LAYERS: [usize; 5] = [25, 29, 33, 37, 41];
 
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +108,18 @@ impl Input {
 pub struct Head {
     pub embedding: DevicePtr,
     pub weight: DevicePtr,
+    /// Reduced correction head (`ATLAS_HY4_DRAFT_VOCAB`): when set, the
+    /// correction loop scores the compacted rows and remaps the argmax to
+    /// global token ids. `None` scores the full vocabulary.
+    pub draft: Option<DraftHeadRef>,
+}
+#[derive(Clone, Copy)]
+pub struct DraftHeadRef {
+    pub weight: DevicePtr,
+    pub rows: usize,
+    pub start: usize,
+    pub total: usize,
+    pub remap: DevicePtr,
 }
 
 pub type EmbeddingLookup<'a> = dyn FnMut(&[u32], DevicePtr, u64) -> Result<()> + 'a;
@@ -212,6 +228,37 @@ impl<'a> Dfly<'a> {
         )
     }
 
+    /// Batched multi-lane draft through [`Dfly::forward_multi`]; the lookup
+    /// embeds the concatenated lane-major query ids in one call.
+    pub fn draft_multi(
+        &mut self,
+        inputs: &[Input],
+        head: Head,
+        comm: Option<&dyn CommBackend>,
+        stream: u64,
+    ) -> Result<Vec<Vec<u32>>> {
+        ensure!(!head.embedding.is_null(), "DFly shared embedding missing");
+        self.forward_multi(
+            inputs,
+            head,
+            &mut |tokens, output, stream| {
+                let bytes: Vec<_> = tokens.iter().flat_map(|id| id.to_le_bytes()).collect();
+                self.ops
+                    .gpu
+                    .copy_h2d_async_retained(&bytes, self.scratch.ids, stream)?;
+                self.ops.embed(
+                    head.embedding,
+                    self.scratch.ids,
+                    output,
+                    tokens.len(),
+                    stream,
+                )
+            },
+            comm,
+            stream,
+        )
+    }
+
     /// The lookup writes the requested BF16 rows to output on the supplied stream.
     pub fn draft_with_embedding_lookup(
         &mut self,
@@ -227,6 +274,7 @@ impl<'a> Dfly<'a> {
             Head {
                 embedding: DevicePtr::NULL,
                 weight,
+                draft: None,
             },
             lookup,
             comm,

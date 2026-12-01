@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::layers::hy4::dfly::{self, TargetCache};
+use crate::traits::Model as _;
 
 pub(super) const PROPOSE: u32 = 9;
 fn validate(c: &ModelConfig) -> Result<()> {
@@ -242,6 +243,13 @@ impl Runtime<'_> {
                         dfly::Head {
                             embedding: self.embed,
                             weight: self.vocab.weight,
+                            draft: self.vocab.draft.as_ref().map(|d| dfly::DraftHeadRef {
+                                weight: d.weight,
+                                rows: d.rows,
+                                start: d.start,
+                                total: d.total,
+                                remap: d.remap,
+                            }),
                         },
                         s.comm.as_deref(),
                         stream,
@@ -252,6 +260,146 @@ impl Runtime<'_> {
                 }
                 result
             })
+    }
+
+    /// Batched multi-lane propose: validates every lane's checkpoint/draft
+    /// state, collects the per-lane inputs, and runs one joint drafter pass.
+    /// Chains come back lane-ordered. On failure every lane is poisoned —
+    /// the partial pass may have aliased any lane's target cache.
+    pub(super) fn propose_multi(
+        &self,
+        s: &Shared,
+        slots: &[usize],
+        bonuses: &[u32],
+        count: usize,
+        stream: u64,
+    ) -> Result<Vec<Vec<u32>>> {
+        ensure!(
+            slots.len() == bonuses.len()
+                && (2..=crate::layers::hy4::dfly::LANES).contains(&slots.len())
+                && (1..=8).contains(&count),
+            "Hy4 DFly multi-lane geometry"
+        );
+        let drafter = self.drafter.as_ref().context("Hy4 DFly disabled")?;
+        let mut inputs = Vec::with_capacity(slots.len());
+        {
+            let mut requests = self.requests.lock();
+            for (&slot, &bonus) in slots.iter().zip(bonuses.iter()) {
+                requests
+                    .get_mut(&slot)
+                    .context("Hy4 DFly slot missing")?
+                    .with_dependent_mut(|_, data| {
+                        ensure!(
+                            !data.poisoned
+                                && data.checkpoint.as_ref().is_some_and(|c| c.history
+                                    == data.history
+                                    && c.draft
+                                        .as_ref()
+                                        .is_some_and(|d| d.ready && d.len == data.history.len())),
+                            "Hy4 DFly checkpoint missing"
+                        );
+                        let mut caches = Self::targets(data, stream)?;
+                        let state = data.draft.as_ref().context("Hy4 DFly capture missing")?;
+                        ensure!(
+                            state.ready && state.len == data.history.len(),
+                            "Hy4 DFly stale hidden/index capture"
+                        );
+                        for (i, cache) in caches.iter_mut().enumerate() {
+                            cache.indices = state.indices(i);
+                        }
+                        inputs.push(dfly::Input {
+                            target_hidden: state.hidden,
+                            caches,
+                            bonus,
+                            count,
+                        });
+                        Ok::<_, anyhow::Error>(())
+                    })?;
+            }
+        }
+        let result = drafter.lock().with_dependent_mut(|_, draft| {
+            draft.draft_multi(
+                &inputs,
+                dfly::Head {
+                    embedding: self.embed,
+                    weight: self.vocab.weight,
+                    draft: self.vocab.draft.as_ref().map(|d| dfly::DraftHeadRef {
+                        weight: d.weight,
+                        rows: d.rows,
+                        start: d.start,
+                        total: d.total,
+                        remap: d.remap,
+                    }),
+                },
+                s.comm.as_deref(),
+                stream,
+            )
+        });
+        if result.is_err() {
+            let mut requests = self.requests.lock();
+            for &slot in slots {
+                if let Some(cell) = requests.get_mut(&slot) {
+                    cell.with_dependent_mut(|_, data| data.poisoned = true);
+                }
+            }
+        }
+        result
+    }
+}
+
+impl Hy4Model {
+    pub(super) fn draft_multi_impl(
+        &self,
+        bonuses: &[u32],
+        count: usize,
+        seqs: &mut [&mut crate::traits::SequenceState],
+        stream: u64,
+    ) -> Result<Option<Vec<Vec<u32>>>> {
+        if self.borrow_dependent().drafter.is_none()
+            || std::env::var("ATLAS_HY4_MULTI_PROPOSE").ok().as_deref() == Some("0")
+        {
+            return Ok(None);
+        }
+        ensure!(
+            bonuses.len() == seqs.len()
+                && (2..=crate::layers::hy4::dfly::LANES).contains(&seqs.len())
+                && (1..=8).contains(&count)
+                && bonuses.iter().all(|&b| (b as usize) < self.vocab_size()),
+            "Hy4 DFly multi-propose input bounds"
+        );
+        let stream = self.eager_stream(stream)?;
+        for seq in seqs.iter_mut() {
+            self.checkpoint_ssm_states(seq)?;
+        }
+        let mut payload: Vec<u32> = Vec::with_capacity(2 * seqs.len());
+        for (seq, &bonus) in seqs.iter().zip(bonuses.iter()) {
+            payload.push(u32::try_from(seq.slot_idx)?);
+            payload.push(bonus);
+        }
+        self.send([
+            super::wire::MULTI_PROPOSE,
+            u32::try_from(seqs.len())?,
+            u32::try_from(count)?,
+            u32::try_from(payload.len())?,
+        ])?;
+        let s = self.borrow_owner();
+        let r = self.borrow_dependent();
+        if let Some(c) = s.comm.as_deref().filter(|c| c.world_size() > 1) {
+            if (1..=c.command_words_max()).contains(&payload.len()) {
+                c.send_command_words(&payload)?;
+            } else {
+                s.gpu.copy_h2d(
+                    &payload
+                        .iter()
+                        .flat_map(|w| w.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                    r.prefill.tokens,
+                )?;
+                c.broadcast(r.prefill.tokens.0, payload.len() * 4, 0)?;
+            }
+        }
+        let slots: Vec<usize> = seqs.iter().map(|seq| seq.slot_idx).collect();
+        r.propose_multi(s, &slots, bonuses, count, stream).map(Some)
     }
 }
 

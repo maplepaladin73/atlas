@@ -16,10 +16,13 @@ pub(super) enum Op {
     Heads,
     Head,
     Pick,
+    PickRemap,
+    HeadBatch,
+    PickBatchT,
 }
 pub(super) struct Ops<'a> {
     pub gpu: &'a dyn GpuBackend,
-    kernels: [KernelHandle; 11],
+    kernels: [KernelHandle; 14],
     config: Config,
 }
 impl<'a> Ops<'a> {
@@ -41,6 +44,9 @@ impl<'a> Ops<'a> {
         handles.push(gpu.kernel("hy4_mla", "hy4_head_gemv")?);
         handles.push(gpu.kernel("hy4_model", "hy4_model_head")?);
         handles.push(gpu.kernel("hy4_model", "hy4_model_argmax")?);
+        handles.push(gpu.kernel("hy4_model", "hy4_model_argmax_remap")?);
+        handles.push(gpu.kernel("hy4_model", "hy4_model_head_batch")?);
+        handles.push(gpu.kernel("hy4_model", "hy4_model_argmax_batch_t")?);
         Ok(Self {
             gpu,
             kernels: handles.try_into().unwrap(),
@@ -232,9 +238,14 @@ impl<'a> Ops<'a> {
         id: DevicePtr,
         comm: Option<&dyn CommBackend>,
         stream: u64,
+        draft: Option<super::DraftHeadRef>,
     ) -> Result<()> {
         let c = self.config;
-        let local = c.vocab / c.world;
+        let (local, total, weight) = if let Some(d) = draft {
+            (d.rows, d.total, d.weight)
+        } else {
+            (c.vocab / c.world, c.vocab, weight)
+        };
         let start = local * c.rank;
         KernelLaunch::new(self.gpu, self.kernel(Op::Head))
             .grid([(local as u32).div_ceil(8), 1, 1])
@@ -255,12 +266,82 @@ impl<'a> Ops<'a> {
                 stream,
             )?;
         }
-        KernelLaunch::new(self.gpu, self.kernel(Op::Pick))
-            .grid([1, 1, 1])
+        if let Some(d) = draft {
+            KernelLaunch::new(self.gpu, self.kernel(Op::PickRemap))
+                .grid([1, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(logits)
+                .arg_ptr(d.remap)
+                .arg_ptr(id)
+                .arg_u32(total as u32)
+                .launch(stream)
+        } else {
+            KernelLaunch::new(self.gpu, self.kernel(Op::Pick))
+                .grid([1, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(logits)
+                .arg_ptr(id)
+                .arg_u32(total as u32)
+                .launch(stream)
+        }
+    }
+
+    /// Batched multi-lane correction head: one pass over the vocab shard
+    /// rows serves all `lanes` (`hy4_model_head_batch`, transposed
+    /// `[vocab][lanes]` output), one exchange of the contiguous transposed
+    /// shard, then per-lane strided argmax writing global token ids into
+    /// `ids_out[0..lanes]`. With a reduced draft head the GEMV covers the
+    /// compacted rows and the argmax remaps; otherwise the full vocabulary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn head_batch(
+        &self,
+        x: DevicePtr,
+        weight: DevicePtr,
+        logits: DevicePtr,
+        ids_out: DevicePtr,
+        lanes: usize,
+        comm: Option<&dyn CommBackend>,
+        stream: u64,
+        draft: Option<super::DraftHeadRef>,
+    ) -> Result<()> {
+        let c = self.config;
+        ensure!(
+            (2..=super::LANES).contains(&lanes),
+            "DFly batched head lane count"
+        );
+        let (local, total, weight) = if let Some(d) = draft {
+            (d.rows, d.total, d.weight)
+        } else {
+            (c.vocab / c.world, c.vocab, weight)
+        };
+        let start = local * c.rank;
+        KernelLaunch::new(self.gpu, self.kernel(Op::HeadBatch))
+            .grid([(local as u32).div_ceil(8), 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(x)
+            .arg_ptr(weight)
+            .arg_ptr(logits.offset(start * lanes * 4))
+            .arg_u32(local as u32)
+            .arg_u32(H as u32)
+            .arg_u32(lanes as u32)
+            .launch(stream)?;
+        if c.world > 1 {
+            crate::layers::glm_kv_shard::pair_exchange(
+                comm.unwrap(),
+                logits.offset(start * lanes * 4),
+                logits.offset((local - start) * lanes * 4),
+                local * lanes * 4,
+                stream,
+            )?;
+        }
+        KernelLaunch::new(self.gpu, self.kernel(Op::PickBatchT))
+            .grid([lanes as u32, 1, 1])
             .block([256, 1, 1])
             .arg_ptr(logits)
-            .arg_ptr(id)
-            .arg_u32(c.vocab as u32)
+            .arg_ptr(draft.map_or(DevicePtr::NULL, |d| d.remap))
+            .arg_ptr(ids_out)
+            .arg_u32(total as u32)
+            .arg_u32(lanes as u32)
             .launch(stream)
     }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+pub(super) const MULTI_PROPOSE: u32 = 14;
 pub(super) const ALLOC: u32 = 1;
 pub(super) const ROW: u32 = 2;
 pub(super) const FREE: u32 = 3;
@@ -133,6 +134,35 @@ impl Hy4Model {
                     .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
                     .collect::<Vec<_>>();
                 r.rows(s, slot, &tokens, words[0], stream)?;
+            }
+            MULTI_PROPOSE => {
+                let lanes = words[1] as usize;
+                let count = words[2] as usize;
+                let payload_words = words[3] as usize;
+                ensure!(
+                    (2..=crate::layers::hy4::dfly::LANES).contains(&lanes)
+                        && (1..=8).contains(&count)
+                        && payload_words == 2 * lanes
+                        && payload_words <= r.prefill.capacity,
+                    "Hy4 worker multi-propose geometry"
+                );
+                let payload: Vec<u32> = if (1..=c.command_words_max()).contains(&payload_words) {
+                    let mut buf = vec![0u32; payload_words];
+                    c.recv_command_words(&mut buf)?;
+                    s.gpu.synchronize(s.gpu.default_stream())?;
+                    buf
+                } else {
+                    c.broadcast(r.prefill.tokens.0, payload_words * 4, 0)?;
+                    let mut bytes = vec![0u8; payload_words * 4];
+                    s.gpu.copy_d2h(r.prefill.tokens, &mut bytes)?;
+                    bytes
+                        .chunks_exact(4)
+                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                        .collect()
+                };
+                let slots: Vec<usize> = (0..lanes).map(|i| payload[2 * i] as usize).collect();
+                let bonuses: Vec<u32> = (0..lanes).map(|i| payload[2 * i + 1]).collect();
+                r.propose_multi(s, &slots, &bonuses, count, stream)?;
             }
             multi_seq::MULTI_DECODE | multi_seq::MULTI_VERIFY => {
                 let seq_count = words[1] as usize;
