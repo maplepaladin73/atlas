@@ -19,6 +19,10 @@ impl Hy4Model {
         let r = self.borrow_dependent();
         if let Some(c) = s.comm.as_deref().filter(|c| c.world_size() > 1) {
             ensure!(c.rank() == 0, "Hy4 command sender must be rank zero");
+            if (1..=c.command_words_max()).contains(&words.len()) {
+                s.gpu.synchronize(s.gpu.default_stream())?;
+                return c.send_command_words(&words);
+            }
             s.gpu.copy_h2d(
                 &words
                     .iter()
@@ -42,14 +46,22 @@ impl Hy4Model {
             c.world_size() > 1 && c.rank() != 0,
             "Hy4 worker rank mismatch"
         );
-        c.receive_idle_command_word(r.command.0)?;
-        c.broadcast(r.command.offset(4).0, 12, 0)?;
-        let mut bytes = [0; 16];
-        s.gpu.copy_d2h(r.command, &mut bytes)?;
-        let words: Vec<_> = bytes
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-            .collect();
+        let words: [u32; 4] = if c.command_words_max() >= 4 {
+            let mut words = [0u32; 4];
+            c.recv_command_words(&mut words)?;
+            s.gpu.synchronize(s.gpu.default_stream())?;
+            words
+        } else {
+            c.receive_idle_command_word(r.command.0)?;
+            c.broadcast(r.command.offset(4).0, 12, 0)?;
+            let mut bytes = [0; 16];
+            s.gpu.copy_d2h(r.command, &mut bytes)?;
+            let mut words = [0u32; 4];
+            for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(4)) {
+                *word = u32::from_le_bytes(chunk.try_into().unwrap());
+            }
+            words
+        };
         let slot = words[1] as usize;
         let stream = s.gpu.default_stream();
         match words[0] {
