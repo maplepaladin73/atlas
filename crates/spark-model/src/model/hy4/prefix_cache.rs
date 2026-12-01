@@ -74,10 +74,11 @@ impl Hy4Model {
             let sub_start = seq.seq_len;
             let sub_end = sub_start + chunk.len();
             let sub_last = last && sub_end == end;
+            let step = cap.min(end - start);
             if prefix_caching
                 && sub_start == 0
-                && (tokens.len() > cap || tokens.len() > g)
-                && let Some((idx, restored)) = r.match_prefix(tokens, cap)
+                && (tokens.len() > step || tokens.len() > g)
+                && let Some((idx, restored)) = r.match_prefix(tokens, step)
             {
                 let stream = self.eager_stream(stream)?;
                 self.send([

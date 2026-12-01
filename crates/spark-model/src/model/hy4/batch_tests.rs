@@ -265,3 +265,65 @@ fn prefix_cache_synchronizes_worker_rank_via_save_and_restore_wire_commands() {
     drop(requests);
     m.free_sequence(&mut seq2).unwrap();
 }
+
+#[test]
+fn multi_sequence_decode_and_verify_batched_advance_and_rollback_slots_independently() {
+    let gpu = MockGpuBackend::new();
+    let weights = store(&gpu);
+    let m = Hy4Model::new(config(), weights, Box::new(gpu), None, 32, 2, 2).unwrap();
+    let stream = m.default_stream();
+    let mut s0 = m.alloc_sequence().unwrap();
+    let mut s1 = m.alloc_sequence().unwrap();
+    m.prefill(&[1, 2], &mut s0, stream).unwrap();
+    m.prefill(&[3, 4, 5], &mut s1, stream).unwrap();
+
+    // Shared-trunk decode_batch across 2 sequences.
+    let logits = m
+        .decode_batch(&[6, 7], &mut [&mut s0, &mut s1], stream)
+        .unwrap();
+    assert_eq!(logits, m.borrow_dependent().batch_logits);
+    assert_eq!(s0.tokens, [1, 2, 6]);
+    assert_eq!(s1.tokens, [3, 4, 5, 7]);
+
+    // Shared-trunk decode_verify_batched across 2 sequences with independent rollback.
+    assert!(m.can_batch_verify(&[3, 2]));
+    m.checkpoint_ssm_states(&mut s0).unwrap();
+    m.checkpoint_ssm_states(&mut s1).unwrap();
+    let picks = m
+        .decode_verify_batched(
+            &[8, 9, 10, 11, 12],
+            &[3, 2],
+            &mut [&mut s0, &mut s1],
+            stream,
+        )
+        .unwrap();
+    assert_eq!(picks.len(), 5);
+    assert_eq!(m.logits_buffer_ptr(), m.borrow_dependent().multi.logits);
+
+    // s0 accepts 2 of 3 rows; s1 accepts all 2 rows.
+    s0.tokens.pop();
+    s0.seq_len -= 1;
+    m.commit_accepted_prefix(&mut s0, 2, 3).unwrap();
+    m.commit_accepted_prefix(&mut s1, 2, 2).unwrap();
+    let requests = m.borrow_dependent().requests.lock();
+    assert_eq!(
+        requests[&s0.slot_idx].borrow_dependent().history,
+        [1, 2, 6, 8, 9]
+    );
+    assert_eq!(
+        requests[&s0.slot_idx].borrow_dependent().layers[0]
+            .attn
+            .committed_len(),
+        5
+    );
+    assert_eq!(
+        requests[&s1.slot_idx].borrow_dependent().history,
+        [3, 4, 5, 7, 11, 12]
+    );
+    assert_eq!(
+        requests[&s1.slot_idx].borrow_dependent().layers[0]
+            .attn
+            .committed_len(),
+        6
+    );
+}
