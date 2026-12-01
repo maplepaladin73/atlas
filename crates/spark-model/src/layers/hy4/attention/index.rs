@@ -282,8 +282,16 @@ impl AttentionCache<'_, '_> {
         let groups_max = (len_base + rows) / 4 + 1;
         if groups_max > 1 {
             let _phase = timing::span("dsa_score", stream)?;
-            KernelLaunch::new(gpu, a.kernels.score_batch)
-                .grid([groups_max as u32, rows.div_ceil(8) as u32, 1])
+            let use_mma = ix.heads >= 16
+                && ix.heads.is_multiple_of(16)
+                && crate::layers::hy4::batch::index_score_mma();
+            let (kern, grid_x) = if use_mma {
+                (a.kernels.score_batch_mma, groups_max.div_ceil(64) as u32)
+            } else {
+                (a.kernels.score_batch, groups_max as u32)
+            };
+            KernelLaunch::new(gpu, kern)
+                .grid([grid_x, rows.div_ceil(8) as u32, 1])
                 .block([256, 1, 1])
                 .arg_ptr(quant)
                 .arg_ptr(scales)
