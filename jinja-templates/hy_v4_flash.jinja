@@ -2,6 +2,10 @@
    Atlas names its disabled effort 'none'; HF names it 'no_think'. #}
 {%- if (enable_thinking is defined and not enable_thinking) or reasoning_effort == 'none' -%}
     {%- set reasoning_effort = 'no_think' -%}
+{%- elif reasoning_effort is defined and reasoning_effort in ['low', 'medium', 'minimal'] -%}
+    {%- set reasoning_effort = 'high' -%}
+{%- elif reasoning_effort is defined and reasoning_effort == 'xhigh' -%}
+    {%- set reasoning_effort = 'max' -%}
 {%- endif -%}
 {#- ----------‑‑‑ special token variables ‑‑‑---------- -#}
 {%- set HYTK = ':opensource' %}
@@ -31,6 +35,9 @@
 {#- ----------‑‑‑ hyperparameters variables ‑‑‑---------- -#}
 {%- if not add_generation_prompt is defined %}
     {%- set add_generation_prompt = false %}
+{%- endif %}
+{%- if preserved_thinking is not defined and preserve_thinking is defined %}
+    {%- set preserved_thinking = preserve_thinking %}
 {%- endif %}
 {%- if not preserved_thinking is defined %}
     {%- if not tools %}
@@ -235,7 +242,7 @@
 {%- set normed_messages = merged_ns.messages %}
 
 {%- set ns = namespace(last_user_index=-1, has_leading_system=false) %}
-{%- if normed_messages and normed_messages[0].role == 'system' %}
+{%- if normed_messages and (normed_messages[0].role == 'system' or normed_messages[0].role == 'developer') %}
     {%- set ns.has_leading_system = true %}
 {%- endif %}
 {%- for message in normed_messages %}
@@ -257,7 +264,8 @@
 {%- set last_ns = namespace(last_is_assistant=false) %}
 {%- set prev_ns = namespace(tool_call_ids=[]) %}
 {%- for message in normed_messages %}
-    {%- if message['role'] == 'system' %}
+    {%- set role = 'system' if message['role'] == 'developer' else message['role'] -%}
+    {%- if role == 'system' %}
         {{- hy_start_token ~ 'system' ~ hy_middle_token -}}
         {#- tools / reasoning_mode only attach to the leading system (messages[0]) -#}
         {%- if loop.first %}
@@ -274,11 +282,11 @@
             {{- render_content(message['content']) -}}
         {%- endif %}
         {{- hy_end_token -}}
-    {%- elif message['role'] == 'user' %}
+    {%- elif role == 'user' %}
         {{- hy_start_token ~ 'user' ~ hy_middle_token -}}
         {{- render_content(message['content']) -}}
         {{- hy_end_token -}}
-    {%- elif message['role'] == 'assistant' %}
+    {%- elif role == 'assistant' %}
         {%- set content_body = render_content(message['content']) -%}
         {#- 'reasoning' takes precedence, fall back to 'reasoning_content' when it is empty -#}
         {%- set reasoning_text = '' %}
@@ -330,22 +338,22 @@
             {%- endif %}
         {%- endif %}
         {#- continuation / prefill: last assistant is still open, do not close with hy_end -#}
-        {%- if not (loop.last and raw_last_assistant) and not (loop.last and fallback_strategy is defined and fallback_strategy == 'reasoning_toolcall_retry') %}
+        {%- if not (loop.last and raw_last_assistant) and not (loop.last and fallback_strategy is defined and fallback_strategy == 'reasoning_toolcall_retry') and not (loop.last and not add_generation_prompt) %}
             {{- hy_end_token -}}
         {%- endif %}
-    {%- elif message['role'] == 'tool' %}
+    {%- elif role == 'tool' %}
         {{- hy_start_token ~ 'tool' ~ hy_middle_token -}}
         {{- render_tool_responses(message['content'], prev_ns.tool_call_ids) -}}
         {{- hy_end_token -}}
     {%- else %}
-        {{- hy_start_token ~ message['role'] ~ hy_middle_token -}}
+        {{- hy_start_token ~ role ~ hy_middle_token -}}
         {{- render_content(message['content']) -}}
         {{- hy_end_token -}}
     {%- endif %}
-    {%- if message['role'] != 'assistant' or not (message['tool_calls'] is defined and message['tool_calls']) %}
+    {%- if role != 'assistant' or not (message['tool_calls'] is defined and message['tool_calls']) %}
         {%- set prev_ns.tool_call_ids = [] %}
     {%- endif %}
-    {%- if loop.last and message['role'] == 'assistant' %}
+    {%- if loop.last and role == 'assistant' %}
         {%- set last_ns.last_is_assistant = true %}
     {%- endif %}
 {%- endfor %}
