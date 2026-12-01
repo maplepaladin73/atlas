@@ -73,16 +73,45 @@ pub(super) fn step_ngram_verify_batch(
     // Batched multi-lane propose: one joint drafter pass for every lane
     // that may speculate, so the correction head and dense trunk amortize
     // across the batch instead of serializing one drafter pass per lane.
-    // Falls back to per-lane propose when the model cannot batch, when
-    // fewer than two lanes participate, or when the joint width does not
-    // fit every participant's remaining context.
-    let widths: Vec<usize> = active
+    // Width-0 lanes drop out of speculation entirely. The current verify
+    // scheduler batches only when every active lane has pending drafts, so
+    // one width-0 lane means the remaining speculative lanes each pay solo
+    // cost on the following steps. Reprice that all-or-nothing sharing
+    // immutably; only after that apply probe state, so replanning does not
+    // consume probe budget.
+    let mut choices: Vec<_> = active
         .iter()
         .map(|a| {
             if a.finished {
+                crate::scheduler::hy4_width::WidthChoice::terminal(0, 0, lanes)
+            } else {
+                width::planned_width_choice(model, a, proposer.max_chain(), lanes)
+            }
+        })
+        .collect();
+    if choices.iter().any(|choice| choice.economic() == 0) {
+        choices = active
+            .iter()
+            .map(|a| {
+                if a.finished {
+                    crate::scheduler::hy4_width::WidthChoice::terminal(0, 0, 1)
+                } else {
+                    width::planned_width_choice(model, a, proposer.max_chain(), 1)
+                }
+            })
+            .collect();
+    }
+    let widths: Vec<usize> = active
+        .iter_mut()
+        .zip(choices.iter().copied())
+        .map(|(a, choice)| {
+            if a.finished {
                 0
             } else {
-                planned_width(model, a, proposer.max_chain(), lanes)
+                crate::scheduler::hy4_width::finish_width_choice(
+                    choice,
+                    &mut a.spec_adapt.hy4_width,
+                )
             }
         })
         .collect();
@@ -111,11 +140,19 @@ pub(super) fn step_ngram_verify_batch(
                     seq_refs.push(&mut a.seq);
                 }
             }
-            match model.eager_draft_multi(&bonuses, uniform, &mut seq_refs, 0) {
+            let propose_started = Instant::now();
+            let multi = model.eager_draft_multi(&bonuses, uniform, &mut seq_refs, 0);
+            let propose_ms = propose_started.elapsed().as_micros() as f64 / 1000.0;
+            match multi {
                 Ok(Some(chains)) => {
                     if chains.len() == order.len()
                         && chains.iter().all(|chain| chain.len() == uniform)
                     {
+                        crate::scheduler::hy4_width::record_propose_cost(
+                            uniform,
+                            order.len(),
+                            propose_ms,
+                        );
                         for (pos, chain) in chains.into_iter().enumerate() {
                             let mut chain = chain;
                             chain.truncate(widths[order[pos]]);

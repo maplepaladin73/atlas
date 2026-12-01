@@ -2,17 +2,44 @@
 
 use super::*;
 
+fn cold_survival() -> DraftSurvival {
+    let mut survival = DraftSurvival::default();
+    for _ in 0..40 {
+        survival.record(7, 0);
+    }
+    survival
+}
+
+fn hot_survival() -> DraftSurvival {
+    let mut survival = DraftSurvival::default();
+    for _ in 0..40 {
+        survival.record(7, 7);
+    }
+    survival
+}
+
 #[test]
-fn seeded_fit_recovers_prior() {
-    let fit = CostFit::seeded();
+fn seeded_verify_fit_recovers_prior() {
+    let fit = CostFit::seeded(VERIFY_PRIOR_BASE_MS, VERIFY_PRIOR_ROW_MS);
     let (base, row) = fit.coefficients();
-    assert!((base - PRIOR_BASE_MS).abs() < 1.0, "base {base}");
-    assert!((row - PRIOR_ROW_MS).abs() < 0.2, "row {row}");
+    assert!((base - VERIFY_PRIOR_BASE_MS).abs() < 1.0, "base {base}");
+    assert!((row - VERIFY_PRIOR_ROW_MS).abs() < 0.2, "row {row}");
+}
+
+#[test]
+fn seeded_propose_fit_recovers_prior() {
+    let fit = CostFit::seeded(PROPOSE_PRIOR_BASE_MS, PROPOSE_PRIOR_DRAFT_MS);
+    let (base, draft) = fit.coefficients();
+    assert!((base - PROPOSE_PRIOR_BASE_MS).abs() < 1.0, "base {base}");
+    assert!(
+        (draft - PROPOSE_PRIOR_DRAFT_MS).abs() < 0.2,
+        "draft {draft}"
+    );
 }
 
 #[test]
 fn fit_tracks_live_samples() {
-    let mut fit = CostFit::seeded();
+    let mut fit = CostFit::seeded(VERIFY_PRIOR_BASE_MS, VERIFY_PRIOR_ROW_MS);
     // Live distribution far from the prior: 40 ms fixed + 8 ms/row.
     for rows in [2, 4, 6, 8] {
         for _ in 0..200 {
@@ -27,6 +54,8 @@ fn fit_tracks_live_samples() {
 #[test]
 fn degenerate_fit_falls_back_to_prior() {
     let fit = CostFit {
+        prior_base_ms: VERIFY_PRIOR_BASE_MS,
+        prior_row_ms: VERIFY_PRIOR_ROW_MS,
         w: 1.0,
         sx: 3.0,
         sxx: 9.0,
@@ -34,7 +63,7 @@ fn degenerate_fit_falls_back_to_prior() {
         sxy: 270.0,
     };
     let (base, row) = fit.coefficients();
-    assert_eq!((base, row), (PRIOR_BASE_MS, PRIOR_ROW_MS));
+    assert_eq!((base, row), (VERIFY_PRIOR_BASE_MS, VERIFY_PRIOR_ROW_MS));
 }
 
 #[test]
@@ -42,30 +71,24 @@ fn predictable_text_widens_unpredictable_narrows() {
     // Survival curves are content-independent here: what matters is that
     // the chooser is monotone in acceptance. High conditional acceptance
     // (hot burst) must not pick a narrower width than low acceptance.
-    let mut hot = DraftSurvival::default();
-    for _ in 0..40 {
-        hot.record(7, 7);
-    }
-    let mut cold = DraftSurvival::default();
-    for _ in 0..40 {
-        cold.record(7, 0);
-    }
-    let wide = choose_width(&hot, 7, 1);
-    let narrow = choose_width(&cold, 7, 1);
-    assert!(wide >= narrow, "wide {wide} narrow {narrow}");
-    assert!((1..=7).contains(&wide) && (1..=7).contains(&narrow));
+    let hot = hot_survival();
+    let cold = cold_survival();
+    let wide = choose_width(&hot, &mut WidthState::default(), 7, 1);
+    let narrow = choose_width(&cold, &mut WidthState::default(), 7, 1);
+    assert!(wide > narrow, "wide {wide} narrow {narrow}");
+    assert!(wide <= 7 && narrow <= 7);
 }
 
 #[test]
 fn width_respects_cap_and_lanes() {
-    let mut survival = DraftSurvival::default();
-    for _ in 0..40 {
-        survival.record(7, 7);
-    }
-    assert!(choose_width(&survival, 2, 1) <= 2);
-    assert!(choose_width(&survival, 0, 1) == 0);
+    let survival = hot_survival();
+    assert!(choose_width(&survival, &mut WidthState::default(), 2, 1) <= 2);
+    assert!(choose_width(&survival, &mut WidthState::default(), 0, 1) == 0);
     // Sharing the fixed cost across lanes never narrows the choice.
-    assert!(choose_width(&survival, 7, 4) >= choose_width(&survival, 7, 1) - 1);
+    assert!(
+        choose_width(&survival, &mut WidthState::default(), 7, 4)
+            >= choose_width(&survival, &mut WidthState::default(), 7, 1) - 1
+    );
 }
 
 #[test]
@@ -76,8 +99,64 @@ fn measured_cost_prior_narrows_low_survival_prose_to_width_two() {
             survival.record(5, accepted);
         }
     }
-    assert_eq!(
-        best_width_for_cost(&survival, 5, 1, PRIOR_BASE_MS, PRIOR_ROW_MS),
-        2
+    let (best, _) = nonzero_width_for_cost(
+        &survival,
+        5,
+        1,
+        VERIFY_PRIOR_BASE_MS,
+        VERIFY_PRIOR_ROW_MS,
+        PROPOSE_PRIOR_BASE_MS,
+        PROPOSE_PRIOR_DRAFT_MS,
     );
+    assert_eq!(best, 2);
+}
+
+#[test]
+fn proposal_cost_makes_zero_acceptance_serial() {
+    let survival = cold_survival();
+    let (economic, best_nonzero, spec_score, serial_score) = economic_width_for_cost(
+        &survival,
+        5,
+        1,
+        VERIFY_PRIOR_BASE_MS,
+        VERIFY_PRIOR_ROW_MS,
+        PROPOSE_PRIOR_BASE_MS,
+        PROPOSE_PRIOR_DRAFT_MS,
+        SERIAL_PRIOR_MS,
+        1.0,
+    );
+    assert_eq!(economic, 0);
+    assert_eq!(best_nonzero, 1);
+    assert!(serial_score > spec_score);
+}
+
+#[test]
+fn high_acceptance_remains_speculative_and_wide() {
+    let survival = hot_survival();
+    let (economic, best_nonzero, spec_score, serial_score) = economic_width_for_cost(
+        &survival,
+        5,
+        1,
+        VERIFY_PRIOR_BASE_MS,
+        VERIFY_PRIOR_ROW_MS,
+        PROPOSE_PRIOR_BASE_MS,
+        PROPOSE_PRIOR_DRAFT_MS,
+        SERIAL_PRIOR_MS,
+        1.0,
+    );
+    assert_eq!(economic, 5);
+    assert_eq!(best_nonzero, 5);
+    assert!(spec_score > serial_score);
+}
+
+#[test]
+fn width_zero_periodically_probes_best_nonzero_width() {
+    let mut state = WidthState::default();
+    for _ in 0..3 {
+        assert_eq!(apply_probe(0, 2, &mut state, 3), (0, false));
+    }
+    assert_eq!(apply_probe(0, 2, &mut state, 3), (2, true));
+    assert_eq!(state.serial_steps, 0);
+    assert_eq!(apply_probe(2, 2, &mut state, 3), (2, false));
+    assert_eq!(state.serial_steps, 0);
 }

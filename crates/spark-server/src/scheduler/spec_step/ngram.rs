@@ -33,33 +33,8 @@ fn finish_proposal(
     Ok(chain)
 }
 
-/// The width a lane would draft at this step: admission-gated, adaptive
-/// for the eager (HY4 DFly) lane, `0` when the lane may not speculate.
-/// Shared by the solo propose and the batched multi-lane propose planner.
-pub(super) fn planned_width(
-    model: &dyn Model,
-    a: &ActiveSeq,
-    max_chain: usize,
-    lanes: usize,
-) -> usize {
-    if model.eager_prompt_lookup()
-        && !super::admission::ngram(a, true, model.verify_context_limit())
-    {
-        return 0;
-    }
-    let count = draft_count(max_chain, model.verify_context_limit(), a.seq.seq_len);
-    // Adaptive draft depth (HY4 DFly only): the width is re-priced every
-    // step from the sequence's decayed per-position acceptance and the
-    // online verify-cost fit. The width may only narrow below
-    // `--num-drafts`, never deepen past it: deeper depths are unvalidated
-    // (live A/B showed acceptance collapsing to 0-1 of 7 at width 7), and
-    // `count` already carries the context-slack bound.
-    if model.eager_prompt_lookup() {
-        crate::scheduler::hy4_width::choose_width(&a.spec_adapt.survival, count, lanes)
-    } else {
-        count
-    }
-}
+#[path = "ngram_width.rs"]
+mod width;
 
 fn propose(
     model: &dyn Model,
@@ -67,12 +42,21 @@ fn propose(
     proposer: &mut NgramProposer,
     lanes: usize,
 ) -> anyhow::Result<Vec<u32>> {
-    let count = planned_width(model, a, proposer.max_chain(), lanes);
+    let count = width::planned_width(model, a, proposer.max_chain(), lanes);
     if count == 0 {
         return Ok(Vec::new());
     }
     let native = if model.eager_prompt_lookup() {
-        model.eager_draft(a.last_token, count, &mut a.seq, 0)
+        let started = Instant::now();
+        let native = model.eager_draft(a.last_token, count, &mut a.seq, 0);
+        if let Ok(Some(_)) = &native {
+            crate::scheduler::hy4_width::record_propose_cost(
+                count,
+                1,
+                started.elapsed().as_micros() as f64 / 1000.0,
+            );
+        }
+        native
     } else {
         Ok(None)
     };
