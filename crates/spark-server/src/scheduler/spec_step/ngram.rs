@@ -50,17 +50,12 @@ pub(super) fn planned_width(
     let count = draft_count(max_chain, model.verify_context_limit(), a.seq.seq_len);
     // Adaptive draft depth (HY4 DFly only): the width is re-priced every
     // step from the sequence's decayed per-position acceptance and the
-    // online verify-cost fit, and may probe deeper than `--num-drafts` (up
-    // to the estimator's cap) when the content is predictable. The context
-    // slack still bounds it.
+    // online verify-cost fit. The width may only narrow below
+    // `--num-drafts`, never deepen past it: deeper depths are unvalidated
+    // (live A/B showed acceptance collapsing to 0-1 of 7 at width 7), and
+    // `count` already carries the context-slack bound.
     if model.eager_prompt_lookup() {
-        let slack = draft_count(
-            crate::scheduler::hy4_width::width_cap(),
-            model.verify_context_limit(),
-            a.seq.seq_len,
-        );
-        crate::scheduler::hy4_width::choose_width(&a.spec_adapt.survival, slack.max(count), lanes)
-            .min(slack)
+        crate::scheduler::hy4_width::choose_width(&a.spec_adapt.survival, count, lanes)
     } else {
         count
     }
