@@ -33,21 +33,46 @@ fn finish_proposal(
     Ok(chain)
 }
 
+/// The width a lane would draft at this step: admission-gated, adaptive
+/// for the eager (HY4 DFly) lane, `0` when the lane may not speculate.
+/// Shared by the solo propose and the batched multi-lane propose planner.
+pub(super) fn planned_width(
+    model: &dyn Model,
+    a: &ActiveSeq,
+    max_chain: usize,
+    lanes: usize,
+) -> usize {
+    if model.eager_prompt_lookup()
+        && !super::admission::ngram(a, true, model.verify_context_limit())
+    {
+        return 0;
+    }
+    let count = draft_count(max_chain, model.verify_context_limit(), a.seq.seq_len);
+    // Adaptive draft depth (HY4 DFly only): the width is re-priced every
+    // step from the sequence's decayed per-position acceptance and the
+    // online verify-cost fit, and may probe deeper than `--num-drafts` (up
+    // to the estimator's cap) when the content is predictable. The context
+    // slack still bounds it.
+    if model.eager_prompt_lookup() {
+        let slack = draft_count(
+            crate::scheduler::hy4_width::width_cap(),
+            model.verify_context_limit(),
+            a.seq.seq_len,
+        );
+        crate::scheduler::hy4_width::choose_width(&a.spec_adapt.survival, slack.max(count), lanes)
+            .min(slack)
+    } else {
+        count
+    }
+}
+
 fn propose(
     model: &dyn Model,
     a: &mut ActiveSeq,
     proposer: &mut NgramProposer,
+    lanes: usize,
 ) -> anyhow::Result<Vec<u32>> {
-    if model.eager_prompt_lookup()
-        && !super::admission::ngram(a, true, model.verify_context_limit())
-    {
-        return Ok(Vec::new());
-    }
-    let count = draft_count(
-        proposer.max_chain(),
-        model.verify_context_limit(),
-        a.seq.seq_len,
-    );
+    let count = planned_width(model, a, proposer.max_chain(), lanes);
     if count == 0 {
         return Ok(Vec::new());
     }
@@ -176,7 +201,7 @@ pub fn step_ngram(
         // the graphed verifies top out at K=4.
         // `a.last_token` is sampled-but-not-pushed (verify_b comment): the
         // searchable context ends at the emitted token, not tokens.last().
-        let chain = match propose(model, a, proposer) {
+        let chain = match propose(model, a, proposer, 1) {
             Ok(chain) => chain,
             Err(error) => {
                 a.engine_error = Some(format!("{error:#}"));
@@ -353,6 +378,15 @@ fn finish_ngram_verify_row(
     while na < nd && drafts[na] == v[na] {
         na += 1;
     }
+    if model.eager_prompt_lookup() {
+        a.spec_adapt.survival.record(nd, na);
+        if repropose {
+            // Solo verify: this row's step is the whole pass, so its timing
+            // prices the adaptive-width cost fit directly. Batched verifies
+            // record once per joint pass in `step_ngram_verify_batch`.
+            crate::scheduler::hy4_width::record_verify_cost(k, verify_us as f64 / 1000.0);
+        }
+    }
 
     // EP: broadcast accept count to worker
     if let Err(e) = model.ep_broadcast_cmd(na as u32) {
@@ -424,7 +458,7 @@ fn finish_ngram_verify_row(
     }
 
     if repropose {
-        let chain = match propose(model, a, proposer) {
+        let chain = match propose(model, a, proposer, 1) {
             Ok(chain) => chain,
             Err(error) => {
                 a.engine_error = Some(format!("{error:#}"));

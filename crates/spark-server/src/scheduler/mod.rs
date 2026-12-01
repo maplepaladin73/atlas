@@ -35,6 +35,7 @@ mod fast_greedy;
 mod finish_guard_tests;
 mod first_token_thinking;
 mod helpers;
+mod hy4_width;
 mod lifecycle;
 #[cfg(test)]
 mod lifecycle_cache_tests;
