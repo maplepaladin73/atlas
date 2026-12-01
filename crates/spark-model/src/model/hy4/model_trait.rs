@@ -117,6 +117,15 @@ impl Model for Hy4Model {
             .propose(self.borrow_owner(), seq.slot_idx, bonus, count, stream)
             .map(Some)
     }
+    fn eager_draft_multi(
+        &self,
+        bonuses: &[u32],
+        count: usize,
+        seqs: &mut [&mut crate::traits::SequenceState],
+        stream: u64,
+    ) -> Result<Option<Vec<Vec<u32>>>> {
+        self.draft_multi_impl(bonuses, count, seqs, stream)
+    }
     fn verify_max_drafts(&self) -> Option<usize> {
         Some(8)
     }
