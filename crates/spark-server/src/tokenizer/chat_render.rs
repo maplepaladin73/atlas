@@ -123,7 +123,10 @@ pub(crate) fn render_chat(
         // last prefill token (qwen-style templates close with
         // `<|im_end|>\n`). Trim trailing whitespace first, then the marker.
         let trimmed = rendered.trim_end();
-        let stripped = trimmed.strip_suffix("<|im_end|>").unwrap_or(trimmed);
+        let stripped = trimmed
+            .strip_suffix("<|im_end|>")
+            .or_else(|| trimmed.strip_suffix("<｜hy_end:opensource｜>"))
+            .unwrap_or(trimmed);
         rendered = stripped.to_string();
         tracing::info!("continue_final_message: stripped trailing EOT for prefill A/B");
     }

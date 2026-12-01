@@ -156,4 +156,116 @@ mod tests {
         assert!(rendered.contains("<arg_key:opensource>n</arg_key:opensource><arg_value:opensource>2</arg_value:opensource>"));
         assert!(rendered.find("first").unwrap() < rendered.find("second").unwrap());
     }
+    #[test]
+    fn hf_template_maps_openai_reasoning_effort_tiers() {
+        let env = build_jinja_env_with(
+            include_str!("../../../../jinja-templates/hy_v4_flash.jinja"),
+            ToolJsonStyle::HfSpaced,
+        )
+        .unwrap();
+        let messages = [json!({"role":"user","content":"Hi"})];
+        let render = |effort: &str| {
+            render_chat(
+                &env,
+                &messages,
+                None,
+                RenderFlags {
+                    enable_thinking: true,
+                    reasoning_effort: Some(effort),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let high = render("high");
+        for tier in ["low", "medium", "minimal"] {
+            assert_eq!(render(tier), high, "tier {tier} must map to high");
+        }
+        let max = render("max");
+        assert_eq!(render("xhigh"), max, "xhigh must map to max");
+        assert!(high.contains("reasoning_effort:high"));
+        assert!(max.contains("reasoning_effort:max"));
+    }
+    #[test]
+    fn hf_template_bridges_preserve_thinking_to_preserved_thinking() {
+        let env = build_jinja_env_with(
+            include_str!("../../../../jinja-templates/hy_v4_flash.jinja"),
+            ToolJsonStyle::HfSpaced,
+        )
+        .unwrap();
+        let messages = [
+            json!({"role":"user","content":"first"}),
+            json!({"role":"assistant","content":"answer","reasoning_content":"secret thought"}),
+            json!({"role":"user","content":"second"}),
+        ];
+        let preserved = render_chat(
+            &env,
+            &messages,
+            None,
+            RenderFlags {
+                enable_thinking: true,
+                preserve_thinking: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(preserved.contains("secret thought"));
+        // UNDEFINED preserve_thinking with no tools defaults to strip.
+        let stripped = render_chat(
+            &env,
+            &messages,
+            None,
+            RenderFlags {
+                enable_thinking: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!stripped.contains("secret thought"));
+    }
+    #[test]
+    fn hf_template_normalizes_developer_role_to_system() {
+        let env = build_jinja_env_with(
+            include_str!("../../../../jinja-templates/hy_v4_flash.jinja"),
+            ToolJsonStyle::HfSpaced,
+        )
+        .unwrap();
+        let messages = [
+            json!({"role":"developer","content":"You are a careful agent."}),
+            json!({"role":"user","content":"Hi"}),
+        ];
+        let tools =
+            [json!({"type":"function","function":{"name":"ping","parameters":{"type":"object"}}})];
+        let rendered = render_chat(&env, &messages, Some(&tools), RenderFlags::default()).unwrap();
+        assert!(rendered.contains(">system<｜hy_middle:opensource｜>"));
+        assert!(rendered.contains("You are a careful agent."));
+        assert!(rendered.contains("<tools>"));
+        assert!(!rendered.contains(">developer<"));
+    }
+    #[test]
+    fn hf_template_continuation_leaves_last_assistant_open() {
+        let env = build_jinja_env_with(
+            include_str!("../../../../jinja-templates/hy_v4_flash.jinja"),
+            ToolJsonStyle::HfSpaced,
+        )
+        .unwrap();
+        let messages = [
+            json!({"role":"user","content":"Hi"}),
+            json!({"role":"assistant","content":"partial ans"}),
+        ];
+        let continued = render_chat(
+            &env,
+            &messages,
+            None,
+            RenderFlags {
+                allow_continue_final: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!continued.trim_end().ends_with("<｜hy_end:opensource｜>"));
+        assert!(continued.contains("partial ans"));
+        let closed = render_chat(&env, &messages, None, RenderFlags::default()).unwrap();
+        assert!(closed.contains("<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>"));
+    }
 }
