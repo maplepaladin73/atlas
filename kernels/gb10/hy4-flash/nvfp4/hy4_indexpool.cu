@@ -321,6 +321,102 @@ extern "C" __global__ void hy4_index_scores_batch(const uint8_t* query,
     }
 }
 
+// Tensor-core batched index scoring: block (page, r_tile) scores one physical
+// pool page of up to 64 groups (g0 = page * 64 .. page * 64 + 63) across up to
+// 8 consecutive query rows (r = r0 .. r0 + 7) using SM120 FP8 tensor cores
+// (mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32).
+// All 8 warps cooperatively stage the page's 64 E4M3 keys (8 KB) and 64 FP32
+// scales into shared memory once per CTA; then warp w (0..7) independently
+// scores query row r = r0 + w (heads must be a multiple of 16) against all 64
+// groups in the page, cutting CTA count and global pool reads by another 64x.
+extern "C" __global__ void hy4_index_scores_batch_mma(const uint8_t* query,
+    const float* q_scale, const __nv_bfloat16* weights, const uint8_t* pool,
+    const unsigned* table, float* scores, unsigned groups_base, unsigned heads,
+    unsigned max_groups, unsigned rows) {
+    unsigned page=blockIdx.x,g0=page*64,r0=blockIdx.y*8;
+    if (r0>=rows) return;
+    unsigned r_count=min(8u,rows-r0);
+    unsigned max_valid_groups=(groups_base+r0+r_count-1)/4;
+    if (g0>=max_valid_groups) return;
+    unsigned tid=threadIdx.x,lane=tid&31u,warp=tid>>5;
+    unsigned physical=table[page];
+    const uint8_t* page_base=pool+(size_t)physical*8448;
+    const float* page_scales=(const float*)(page_base+8192);
+    __shared__ __align__(16) uint8_t sK[64][144];
+    __shared__ float s_kscale[64];
+    for (unsigned idx=tid;idx<64*8;idx+=256) {
+        unsigned rg=idx>>3,col=(idx&7u)*16;
+        uint4 v={0u,0u,0u,0u};
+        if (g0+rg<max_valid_groups)
+            v=*(const uint4*)(page_base+rg*128+col);
+        *(uint4*)&sK[rg][col]=v;
+    }
+    if (tid<64)
+        s_kscale[tid]=(g0+tid<max_valid_groups)?page_scales[tid]:0.f;
+    __syncthreads();
+    if (warp>=r_count) return;
+    unsigned r=r0+warp;
+    unsigned row_groups=(groups_base+r)/4;
+    if (g0>=row_groups) return;
+    unsigned g=lane>>2,t4=lane&3u;
+    size_t rbase=(size_t)r*heads;
+    float sum_even[8]={0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+    float sum_odd[8]={0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+    for (unsigned h0=0;h0<heads;h0+=16) {
+        const uint8_t* q_h0=query+(rbase+h0)*128;
+        unsigned a[4][4];
+        #pragma unroll
+        for (unsigned ks=0;ks<4;++ks) {
+            unsigned kk=ks*32;
+            a[ks][0]=*(const unsigned*)(q_h0+g*128+kk+4*t4);
+            a[ks][1]=*(const unsigned*)(q_h0+(g+8)*128+kk+4*t4);
+            a[ks][2]=*(const unsigned*)(q_h0+g*128+kk+16+4*t4);
+            a[ks][3]=*(const unsigned*)(q_h0+(g+8)*128+kk+16+4*t4);
+        }
+        float w0=(float)weights[rbase+h0+g]*q_scale[rbase+h0+g];
+        float w1=(float)weights[rbase+h0+g+8]*q_scale[rbase+h0+g+8];
+        #pragma unroll
+        for (unsigned nt=0;nt<8;++nt) {
+            if (g0+nt*8>=row_groups) break;
+            float c[4]={0.f,0.f,0.f,0.f};
+            unsigned nc=nt*8+g;
+            #pragma unroll
+            for (unsigned ks=0;ks<4;++ks) {
+                unsigned kk=ks*32;
+                unsigned b0=*(const unsigned*)&sK[nc][kk+4*t4];
+                unsigned b1=*(const unsigned*)&sK[nc][kk+16+4*t4];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
+                    : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3])
+                    : "r"(a[ks][0]), "r"(a[ks][1]), "r"(a[ks][2]), "r"(a[ks][3]),
+                      "r"(b0), "r"(b1),
+                      "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+            }
+            sum_even[nt]+=w0*fmaxf(0.f,c[0])+w1*fmaxf(0.f,c[2]);
+            sum_odd[nt] +=w0*fmaxf(0.f,c[1])+w1*fmaxf(0.f,c[3]);
+        }
+    }
+    float norm_scale=rsqrtf((float)heads*128.f);
+    #pragma unroll
+    for (unsigned nt=0;nt<8;++nt) {
+        if (g0+nt*8>=row_groups) break;
+        float se=sum_even[nt],so=sum_odd[nt];
+        #pragma unroll
+        for (unsigned offset=4;offset<=16;offset<<=1) {
+            se+=__shfl_xor_sync(0xffffffff,se,offset);
+            so+=__shfl_xor_sync(0xffffffff,so,offset);
+        }
+        if (g==0) {
+            unsigned rg0=nt*8+t4*2,rg1=rg0+1;
+            if (g0+rg0<row_groups)
+                scores[(size_t)r*max_groups+g0+rg0]=se*s_kscale[rg0]*norm_scale;
+            if (g0+rg1<row_groups)
+                scores[(size_t)r*max_groups+g0+rg1]=so*s_kscale[rg1]*norm_scale;
+        }
+    }
+}
+
 // Exact float ordering key for radix threshold selection. Zero is normalized
 // because IEEE equality treats -0.0 and +0.0 as ties while their bit patterns
 // differ. Physical DSA scores are finite; NaNs are not part of the model contract.

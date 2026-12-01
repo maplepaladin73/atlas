@@ -260,7 +260,7 @@ fn swa_has_no_pool_reduces_before_post_norm_and_includes_sink_for_prefill_and_de
     assert!(a.index.is_none());
     assert_eq!(a.rope.rope_theta, 10000.);
     let mut cache = AttentionCache::new(&a, 1024, 64).unwrap();
-    assert_eq!(cache.layout.table.len(), 9);
+    assert_eq!(cache.layout.table.len(), 12);
     assert_eq!(cache.pool_bytes, 0);
     let comm = Comm {
         gpu: &gpu,

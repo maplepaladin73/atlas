@@ -1007,18 +1007,18 @@ pub fn run(
                 // N-gram / DFly speculative: CPU proposer + graphed K=2 verify
                 // (single-seq) or per-slot DFly eager verify across active[0..C].
                 if let Some(ref mut proposer) = ngram_proposer {
-                    for i in 0..active.len() {
-                        let seq_len_before = active[i].seq.seq_len;
-                        step_ngram(
-                            &*model,
-                            &mut active[i..=i],
-                            &sched,
-                            proposer,
-                            adaptive_sampling,
-                            &verify_ctx,
-                        );
-                        let emitted = active[i].seq.seq_len.saturating_sub(seq_len_before);
-                        active[i].mtp_acct.record_verify_emitted(emitted);
+                    let lens_before: Vec<usize> = active.iter().map(|a| a.seq.seq_len).collect();
+                    step_ngram(
+                        &*model,
+                        &mut active,
+                        &sched,
+                        proposer,
+                        adaptive_sampling,
+                        &verify_ctx,
+                    );
+                    for (a, &b) in active.iter_mut().zip(lens_before.iter()) {
+                        a.mtp_acct
+                            .record_verify_emitted(a.seq.seq_len.saturating_sub(b));
                     }
                 }
             } else if use_self_speculative

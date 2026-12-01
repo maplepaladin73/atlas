@@ -25,6 +25,7 @@ mod collectives;
 mod compute;
 mod draft;
 mod model_trait;
+mod multi_seq;
 mod prefix_cache;
 mod rollback_benchmark;
 mod speculation;
@@ -285,7 +286,7 @@ impl Hy4Model {
                 max_batch,
                 multi: batch::Workspace::new(
                     s,
-                    crate::layers::hy4::batch::MAX_ROWS.min(s.max_seq),
+                    crate::layers::hy4::batch::MAX_ROWS.min(s.max_seq.saturating_mul(max_batch)),
                 )?,
                 prefill: batch::Workspace::new(
                     s,

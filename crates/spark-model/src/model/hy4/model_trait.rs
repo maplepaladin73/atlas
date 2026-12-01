@@ -153,6 +153,20 @@ impl Model for Hy4Model {
     ) -> Result<[u32; 4]> {
         Self::unavailable()
     }
+    fn can_batch_verify(&self, ks: &[usize]) -> bool {
+        self.can_batch_verify_ks(ks)
+    }
+    fn decode_verify_batched(
+        &self,
+        tokens: &[u32],
+        ks: &[usize],
+        seqs: &mut [&mut SequenceState],
+        stream: u64,
+    ) -> Result<Vec<u32>> {
+        let ptr =
+            self.forward_multi_seq(tokens, ks, seqs, super::multi_seq::MULTI_VERIFY, stream)?;
+        self.argmax_batch(ptr, tokens.len(), stream)
+    }
     fn save_hidden_for_mtp(&self, _t: usize, _st: u64) -> Result<()> {
         Self::unavailable()
     }
@@ -210,6 +224,16 @@ impl Model for Hy4Model {
             "Hy4 decode batch geometry"
         );
         let stream = self.eager_stream(stream)?;
+        if tokens.len() > 1 && super::multi_seq::enabled() {
+            let ks = vec![1usize; tokens.len()];
+            return self.forward_multi_seq(
+                tokens,
+                &ks,
+                seqs,
+                super::multi_seq::MULTI_DECODE,
+                stream,
+            );
+        }
         for (i, (&token, seq)) in tokens.iter().zip(seqs).enumerate() {
             let ptr = self.forward_token(token, seq, stream)?;
             s.gpu.copy_d2d_async(
@@ -365,6 +389,9 @@ impl Model for Hy4Model {
     }
     fn is_ep(&self) -> bool {
         self.borrow_owner().config.tp_world_size > 1
+    }
+    fn ep_protocol_v2(&self) -> bool {
+        true
     }
     fn ep_broadcast_cmd(&self, cmd: u32) -> Result<()> {
         if cmd == STOP {

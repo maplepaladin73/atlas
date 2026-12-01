@@ -14,9 +14,9 @@ pub(super) struct Workspace<'a> {
     _memory: Owned<'a>,
     pub capacity: usize,
     pub tokens: DevicePtr,
-    highway: DevicePtr,
+    pub highway: DevicePtr,
     pub normed: DevicePtr,
-    output: DevicePtr,
+    pub output: DevicePtr,
     pub post: DevicePtr,
     pub logits: DevicePtr,
 }
@@ -57,7 +57,7 @@ impl Runtime<'_> {
             !tokens.is_empty()
                 && tokens.len() <= w.capacity
                 && matches!(mode, BATCH | LAST | VERIFY)
-                && (mode != VERIFY || tokens.len() <= MAX_ROWS),
+                && (mode != VERIFY || tokens.len() <= MAX_ROWS.min(s.max_seq)),
             "Hy4 invalid batch geometry/logit mode"
         );
         let mut requests = self.requests.lock();
@@ -306,7 +306,7 @@ impl Hy4Model {
             r.prefill.tokens
         };
         let capacity = if mode == VERIFY {
-            r.multi.capacity
+            r.multi.capacity.min(MAX_ROWS.min(s.max_seq))
         } else {
             r.prefill.capacity
         };

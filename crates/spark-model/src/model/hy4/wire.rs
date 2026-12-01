@@ -134,6 +134,57 @@ impl Hy4Model {
                     .collect::<Vec<_>>();
                 r.rows(s, slot, &tokens, words[0], stream)?;
             }
+            multi_seq::MULTI_DECODE | multi_seq::MULTI_VERIFY => {
+                let seq_count = words[1] as usize;
+                let total_rows = words[2] as usize;
+                let payload_words = words[3] as usize;
+                ensure!(
+                    seq_count > 1
+                        && seq_count <= r.max_batch
+                        && total_rows >= seq_count
+                        && total_rows <= r.multi.capacity
+                        && payload_words == 3 * seq_count + total_rows
+                        && payload_words <= r.prefill.capacity,
+                    "Hy4 worker multi-seq geometry"
+                );
+                let payload: Vec<u32> = if (1..=c.command_words_max()).contains(&payload_words) {
+                    let mut buf = vec![0u32; payload_words];
+                    c.recv_command_words(&mut buf)?;
+                    s.gpu.synchronize(s.gpu.default_stream())?;
+                    buf
+                } else {
+                    c.broadcast(r.prefill.tokens.0, payload_words * 4, 0)?;
+                    let mut bytes = vec![0u8; payload_words * 4];
+                    s.gpu.copy_d2h(r.prefill.tokens, &mut bytes)?;
+                    bytes
+                        .chunks_exact(4)
+                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                        .collect()
+                };
+                let flat_tokens = &payload[3 * seq_count..];
+                s.gpu.copy_h2d(
+                    &flat_tokens
+                        .iter()
+                        .flat_map(|t| t.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                    r.multi.tokens,
+                )?;
+                let mut spans = Vec::with_capacity(seq_count);
+                let mut off = 0usize;
+                for i in 0..seq_count {
+                    let seq_slot = payload[3 * i] as usize;
+                    let k = payload[3 * i + 1] as usize;
+                    let pos = payload[3 * i + 2] as usize;
+                    ensure!(
+                        k > 0 && off + k <= flat_tokens.len(),
+                        "Hy4 worker multi-seq span bounds"
+                    );
+                    spans.push((seq_slot, pos, &flat_tokens[off..off + k]));
+                    off += k;
+                }
+                ensure!(off == flat_tokens.len(), "Hy4 worker multi-seq span sum");
+                r.rows_multi(s, &spans, flat_tokens, words[0], stream)?;
+            }
             FREE => {
                 s.gpu.synchronize(stream)?;
                 r.requests.lock().remove(&slot);

@@ -372,6 +372,16 @@ pub fn verify_pick_eager_fp32(
     a: &mut ActiveSeq,
     ctx: &LogitsContext,
 ) -> anyhow::Result<Vec<u32>> {
+    verify_pick_eager_fp32_at(model, argmax_ids, a, ctx, 0)
+}
+
+pub fn verify_pick_eager_fp32_at(
+    model: &dyn Model,
+    argmax_ids: &[u32],
+    a: &mut ActiveSeq,
+    ctx: &LogitsContext,
+    row_base: usize,
+) -> anyhow::Result<Vec<u32>> {
     anyhow::ensure!(
         a.grammar_state.is_none() && a.temperature == 0.0 && model.decode_logits_fp32(),
         "native lookup verification requires greedy grammarless FP32 logits"
@@ -382,7 +392,10 @@ pub fn verify_pick_eager_fp32(
     }
     let vocab = model.vocab_size();
     let mut buf = HostRows::take(&ctx.scratch.host_bytes, argmax_ids.len() * vocab * 4);
-    model.copy_logits_to_host(model.logits_buffer_ptr(), &mut buf)?;
+    model.copy_logits_to_host(
+        model.logits_buffer_ptr().offset(row_base * vocab * 4),
+        &mut buf,
+    )?;
     selection::span_picks(argmax_ids.len(), a, ctx, None, |i, a| {
         Ok::<_, anyhow::Error>(verify_pick_with_pipeline(
             &buf[i * vocab * 4..(i + 1) * vocab * 4],

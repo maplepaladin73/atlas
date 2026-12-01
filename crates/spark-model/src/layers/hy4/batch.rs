@@ -105,6 +105,14 @@ pub(crate) fn mla_verify_mma() -> bool {
     std::env::var("ATLAS_HY4_MLA_VERIFY_MMA").ok().as_deref() == Some("1")
 }
 
+/// `ATLAS_HY4_INDEX_SCORE_MMA`: tensor-core FP8 (`m16n8k32.e4m3`) batched DSA
+/// index scoring (`hy4_index_scores_batch_mma`, 64 groups/page × 8 query rows
+/// per CTA). Default ON (`!= "0"`); setting `=0` falls back to scalar
+/// `hy4_index_scores_batch`.
+pub(crate) fn index_score_mma() -> bool {
+    std::env::var("ATLAS_HY4_INDEX_SCORE_MMA").ok().as_deref() != Some("0")
+}
+
 pub(crate) fn router_mma_from_env(v: Option<&str>) -> bool {
     v == Some("1")
 }
