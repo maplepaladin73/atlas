@@ -15,20 +15,25 @@
 //!
 //! The verify cost model is measured online: a decayed least-squares fit of
 //! verify-step milliseconds over verify rows, fed by the scheduler's own
-//! per-step timing (`verify_us`), seeded with a prior of 55 ms +
-//! 7.4 ms/row measured on the production TP2 pair (2026-12-01 prose width
+//! per-step timing (`verify_us`), seeded with a prior of 57.4 ms +
+//! 8.15 ms/row measured on the production TP2 pair (2026-12-01 fixed-width
 //! sweep). Solo steps fit the whole pass; batched steps fit the joint pass
 //! once (total rows), and each lane's width is then scored against its cost
 //! share — the fixed part divided across the lanes sharing the pass.
 //!
 //! The proposal cost model is likewise a decayed least-squares fit, but over
-//! draft count. It is seeded from the 2026-12-01 width-5 production timing
-//! breakdown (18.17 ms total: trunk 7.24, correction non-head 2.34, head
-//! 8.54). The split into fixed and per-draft cost is provisional until the
-//! fixed-width timing sweep measures widths 1–5; override it with
+//! draft count. It is seeded from the 2026-12-01 fixed-width production
+//! sweep (6.58 ms + 2.39 ms/draft scheduler wall time); override it with
 //! `ATLAS_HY4_PROPOSE_PRIOR=base_ms,draft_ms`. Only solo proposal timings
 //! train the fit. Multi-lane proposals are logged but not fitted yet because
 //! their trunk/head costs amortize differently across lanes.
+//!
+//! Speculative steps also pay scheduler/acceptance overhead outside the
+//! measured verify and proposal calls. That residual is priced with
+//! `ATLAS_HY4_SPEC_OVERHEAD_MS` (default 2.6 ms, measured in the 2026-12-01
+//! prose window). HY4 scores exploitation with the survival estimator's
+//! posterior mean, not its GLM-oriented UCB/burst exploration bonus, so one
+//! lucky narrow accept cannot trigger a width-5 excursion on prose.
 //!
 //! Width 0 uses `ATLAS_HY4_SERIAL_MS` (default 58.5 ms, the measured
 //! 2026-12-01 TP2 serial prose step) as the serial action cost. Because a
@@ -45,85 +50,15 @@
 use super::dflash_width::{DraftSurvival, MAX_DRAFTS};
 use std::sync::{Mutex, OnceLock};
 
+#[path = "hy4_width_config.rs"]
+mod config;
+use config::*;
+
 /// Drafts a verify may carry past the anchor row: the DFly wire protocol
 /// caps `count` at 8, but the survival estimator tracks [`MAX_DRAFTS`]
 /// positions, so the adaptive width is bounded by both.
 pub(crate) fn width_cap() -> usize {
     MAX_DRAFTS.min(8)
-}
-
-fn adaptive_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ATLAS_HY4_ADAPTIVE_WIDTH").ok().as_deref() != Some("0"))
-}
-
-fn fixed_width() -> Option<usize> {
-    static PINNED: OnceLock<Option<usize>> = OnceLock::new();
-    *PINNED.get_or_init(|| {
-        std::env::var("ATLAS_HY4_FIXED_WIDTH")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .filter(|&w| w >= 1)
-    })
-}
-
-fn width_zero_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ATLAS_HY4_WIDTH_ZERO").ok().as_deref() != Some("0"))
-}
-
-fn probe_interval() -> u32 {
-    static INTERVAL: OnceLock<u32> = OnceLock::new();
-    *INTERVAL.get_or_init(|| {
-        std::env::var("ATLAS_HY4_WIDTH_PROBE_SERIAL")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .filter(|&n| n >= 1)
-            .unwrap_or(64)
-    })
-}
-
-fn width_zero_margin() -> f64 {
-    static MARGIN: OnceLock<f64> = OnceLock::new();
-    *MARGIN.get_or_init(|| {
-        std::env::var("ATLAS_HY4_WIDTH_ZERO_MARGIN")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(1.0)
-    })
-}
-
-fn serial_ms() -> f64 {
-    static MS: OnceLock<f64> = OnceLock::new();
-    *MS.get_or_init(|| {
-        std::env::var("ATLAS_HY4_SERIAL_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(SERIAL_PRIOR_MS)
-    })
-}
-
-fn propose_prior() -> (f64, f64) {
-    static PRIOR: OnceLock<(f64, f64)> = OnceLock::new();
-    *PRIOR.get_or_init(|| {
-        let parsed = std::env::var("ATLAS_HY4_PROPOSE_PRIOR")
-            .ok()
-            .and_then(|spec| {
-                let (base, draft) = spec.split_once(',')?;
-                let base = base.trim().parse::<f64>().ok()?;
-                let draft = draft.trim().parse::<f64>().ok()?;
-                (base.is_finite() && base > 0.0 && draft.is_finite() && draft >= 0.0)
-                    .then_some((base, draft))
-            });
-        parsed.unwrap_or((PROPOSE_PRIOR_BASE_MS, PROPOSE_PRIOR_DRAFT_MS))
-    })
-}
-
-fn log_enabled() -> bool {
-    static LOG: OnceLock<bool> = OnceLock::new();
-    *LOG.get_or_init(|| std::env::var("ATLAS_HY4_WIDTH_LOG").ok().as_deref() == Some("1"))
 }
 
 /// Decayed least-squares fit of milliseconds over a one-dimensional width or
@@ -140,13 +75,15 @@ struct CostFit {
 }
 
 const DECAY: f64 = 0.98;
-const VERIFY_PRIOR_BASE_MS: f64 = 55.0;
-const VERIFY_PRIOR_ROW_MS: f64 = 7.4;
-/// Provisional linearization of the width-5 propose timing. The correction
-/// loop unquestionably scales with draft count; how much of the trunk is
-/// fixed versus row-scaling is what the width sweep is meant to measure.
-const PROPOSE_PRIOR_BASE_MS: f64 = 5.4;
-const PROPOSE_PRIOR_DRAFT_MS: f64 = 2.55;
+const VERIFY_PRIOR_BASE_MS: f64 = 57.36;
+const VERIFY_PRIOR_ROW_MS: f64 = 8.15;
+/// Measured scheduler-level proposal wall time in the 2026-12-01 fixed-width
+/// sweep. Trunk cost is mostly fixed; correction/head cost scales per draft.
+const PROPOSE_PRIOR_BASE_MS: f64 = 6.58;
+const PROPOSE_PRIOR_DRAFT_MS: f64 = 2.39;
+/// Scheduler/acceptance/emit residual measured by comparing prose wall time
+/// per speculative step with verify+propose+commit in the 2026-12-01 window.
+const SPEC_OVERHEAD_PRIOR_MS: f64 = 2.6;
 /// 17.09 tok/s serial prose control measured on the production TP2 pair,
 /// 2026-12-01 (`disable_mtp=true`, zero verify rows): 1000/17.09 ≈ 58.5 ms.
 const SERIAL_PRIOR_MS: f64 = 58.5;
@@ -269,7 +206,9 @@ fn nonzero_width_for_cost(
         // Keeping the per-draft term per lane is conservative until the
         // multi-lane correction-head sharing is measured and fitted.
         let propose_cost = propose_base / lanes + propose_draft_ms * w as f64;
-        let score = f64::from(survival.expected(w)) / (verify_cost + propose_cost);
+        let overhead_cost = spec_overhead_ms() / lanes;
+        let score = f64::from(survival.expected_posterior(w))
+            / (verify_cost + propose_cost + overhead_cost);
         if score > best_score {
             best_score = score;
             best = w;
@@ -321,6 +260,7 @@ pub(crate) struct WidthChoice {
     propose_base: f64,
     propose_draft_ms: f64,
     serial_ms: f64,
+    overhead_ms: f64,
     expected: f32,
     cap: usize,
     lanes: usize,
@@ -339,6 +279,7 @@ impl WidthChoice {
             propose_base: 0.0,
             propose_draft_ms: 0.0,
             serial_ms: 0.0,
+            overhead_ms: 0.0,
             expected: 0.0,
             cap,
             lanes,
@@ -393,7 +334,8 @@ pub(crate) fn plan_width(survival: &DraftSurvival, max_width: usize, lanes: usiz
         propose_base,
         propose_draft_ms,
         serial_ms: serial,
-        expected: survival.expected(best_nonzero),
+        overhead_ms: spec_overhead_ms(),
+        expected: survival.expected_posterior(best_nonzero),
         cap,
         lanes,
         probeable: true,
@@ -436,7 +378,7 @@ pub(crate) fn finish_width_choice(choice: WidthChoice, state: &mut WidthState) -
         tracing::info!(
             "HY4 width: chose {best}/{} lanes={:.0} base={:.1} row_ms={:.2} \
              expected={:.2} propose_base={:.1} propose_draft_ms={:.2} \
-             serial_ms={:.1} spec_score={:.5} serial_score={:.5} probe={probe}",
+             serial_ms={:.1} overhead_ms={:.1} spec_score={:.5} serial_score={:.5} probe={probe}",
             choice.cap,
             choice.lanes,
             choice.verify_base,
@@ -445,6 +387,7 @@ pub(crate) fn finish_width_choice(choice: WidthChoice, state: &mut WidthState) -
             choice.propose_base,
             choice.propose_draft_ms,
             choice.serial_ms,
+            choice.overhead_ms,
             choice.best_score,
             choice.serial_score,
         );

@@ -149,6 +149,75 @@ fn high_acceptance_remains_speculative_and_wide() {
     assert!(spec_score > serial_score);
 }
 
+fn synthesized_survival(hazards: [u32; 5], steps: u32) -> DraftSurvival {
+    let mut survival = DraftSurvival::default();
+    for step in 0..steps {
+        let mut accepted = 0usize;
+        for (j, &hazard) in hazards.iter().enumerate() {
+            if ((step as usize * 31 + j * 17) % 100) < hazard as usize {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        survival.record(5, accepted);
+    }
+    survival
+}
+
+#[test]
+fn posterior_mean_excludes_ucb_and_burst_floor() {
+    let mut survival = DraftSurvival::default();
+    for _ in 0..10 {
+        survival.record(5, 1);
+    }
+    survival.record(1, 1);
+    assert!(
+        survival.expected(5) > survival.expected_posterior(5),
+        "biased {} posterior {}",
+        survival.expected(5),
+        survival.expected_posterior(5)
+    );
+}
+
+#[test]
+fn below_width_one_break_even_selects_serial() {
+    let survival = synthesized_survival([40, 30, 20, 10, 10], 300);
+    let (economic, best_nonzero, spec_score, serial_score) = economic_width_for_cost(
+        &survival,
+        5,
+        1,
+        VERIFY_PRIOR_BASE_MS,
+        VERIFY_PRIOR_ROW_MS,
+        PROPOSE_PRIOR_BASE_MS,
+        PROPOSE_PRIOR_DRAFT_MS,
+        SERIAL_PRIOR_MS,
+        1.0,
+    );
+    assert_eq!(economic, 0);
+    assert_eq!(best_nonzero, 1);
+    assert!(serial_score > spec_score);
+}
+
+#[test]
+fn above_width_one_break_even_remains_narrowly_speculative() {
+    let survival = synthesized_survival([60, 30, 20, 10, 10], 300);
+    let (economic, best_nonzero, spec_score, serial_score) = economic_width_for_cost(
+        &survival,
+        5,
+        1,
+        VERIFY_PRIOR_BASE_MS,
+        VERIFY_PRIOR_ROW_MS,
+        PROPOSE_PRIOR_BASE_MS,
+        PROPOSE_PRIOR_DRAFT_MS,
+        SERIAL_PRIOR_MS,
+        1.0,
+    );
+    assert_eq!(economic, 1);
+    assert_eq!(best_nonzero, 1);
+    assert!(spec_score > serial_score);
+}
+
 #[test]
 fn width_zero_periodically_probes_best_nonzero_width() {
     let mut state = WidthState::default();

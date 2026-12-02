@@ -195,6 +195,22 @@ impl DraftSurvival {
         }
         total
     }
+
+    /// Expected tokens without exploration optimism: the posterior mean only,
+    /// with neither the UCB bonus nor the burst floor. HY4 uses this for its
+    /// economic width decision because its probe mechanism owns exploration;
+    /// pricing exploitation with the optimistic estimate otherwise turns a
+    /// lucky narrow accept into repeated deep verifies on low-survival prose.
+    pub(crate) fn expected_posterior(&self, width: usize) -> f32 {
+        let p = params();
+        let (mut survive, mut total) = (1.0, 1.0);
+        for j in 0..width.min(MAX_DRAFTS) {
+            let mean = (self.accepted[j] + p.prior_h * p.prior_w) / (self.verified[j] + p.prior_w);
+            survive *= mean.min(1.0);
+            total += survive;
+        }
+        total
+    }
 }
 
 /// The tensor-parallel ranks the verify runs on, set once at startup
