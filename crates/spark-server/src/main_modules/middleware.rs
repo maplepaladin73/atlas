@@ -125,8 +125,9 @@ pub(crate) async fn require_auth_middleware(
 /// before dispatching to the handler; denied requests short-circuit with
 /// 429 + OpenAI error body + `retry-after` header.
 ///
-/// Identity precedence (from `rate_limiter::extract_identity`):
-/// Bearer token → X-Forwarded-For → socket peer addr.
+/// Identity precedence (from `rate_limiter::extract_identity_for_request`):
+/// verified Bearer token (when `--require-auth` is active) → loopback-proxy
+/// `X-Forwarded-For` → socket peer addr.
 ///
 /// Headers emitted in both allow and deny paths:
 ///   x-ratelimit-limit-{requests,tokens}
@@ -177,7 +178,8 @@ pub(crate) async fn rate_limit_middleware(
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|ci| ci.0);
-    let identity = rate_limiter::extract_identity(req.headers(), peer);
+    let identity =
+        rate_limiter::extract_identity_for_request(req.headers(), peer, host.auth().is_some());
 
     // Estimated token cost = this request's conservative upper bound.
     // We use max_seq_len as the ceiling; true-up is applied on completion

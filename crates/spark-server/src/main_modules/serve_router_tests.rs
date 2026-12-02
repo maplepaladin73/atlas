@@ -19,7 +19,7 @@ use tower::ServiceExt as _;
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::SubscriberExt as _;
 
-use super::{bind_and_announce, cors_layer, ready_line};
+use super::{bind_and_announce, cors_layer, is_loopback_bind, log_bind_exposure, ready_line};
 use crate::main_modules::model_host::ModelHost;
 
 #[tokio::test]
@@ -180,5 +180,50 @@ fn a_wildcard_bind_is_rendered_as_an_address_a_user_can_paste() {
     assert_eq!(
         ready_line("::1", 8000, Some("m")),
         "Server live and ready at [::1]:8000 running m"
+    );
+}
+
+#[test]
+fn loopback_bind_classification_covers_v4_v6_and_lan_addresses() {
+    for lo in [
+        "127.0.0.1",
+        "127.0.1.1",
+        "::1",
+        "[::1]",
+        "localhost",
+        "LOCALHOST",
+    ] {
+        assert!(is_loopback_bind(lo), "{lo} should be loopback");
+    }
+    for non_lo in [
+        "0.0.0.0",
+        "::",
+        "[::]",
+        "192.168.68.75",
+        "10.0.0.5",
+        "spark.local",
+    ] {
+        assert!(
+            !is_loopback_bind(non_lo),
+            "{non_lo} must not be classified as loopback"
+        );
+    }
+}
+
+#[test]
+fn non_loopback_bind_without_auth_logs_explicit_unauthenticated_warning() {
+    for bind in ["0.0.0.0", "::", "192.168.68.75"] {
+        let (_, lines) = logged(|| log_bind_exposure(bind, 8000, false));
+        assert!(
+            lines.iter().any(|l| l.contains("WITHOUT --require-auth")),
+            "expected unauthenticated exposure warning for {bind}: {lines:#?}"
+        );
+    }
+    let (_, authed_lines) = logged(|| log_bind_exposure("192.168.68.75", 8000, true));
+    assert!(
+        authed_lines
+            .iter()
+            .any(|l| l.contains("--require-auth is ON")),
+        "expected authenticated exposure notice: {authed_lines:#?}"
     );
 }

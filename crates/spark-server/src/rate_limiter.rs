@@ -7,11 +7,11 @@
 //! elapsed wall time.
 //!
 //! Identity resolution order (first match wins):
-//! 1. `Authorization: Bearer <token>` — the authenticated client's key.
-//! 2. First entry of `X-Forwarded-For` — when Atlas sits behind a reverse
-//!    proxy or load balancer. Trusted because Atlas is typically deployed
-//!    behind a tenant-operated proxy.
-//! 3. Socket peer address — fallback for unauthenticated direct calls.
+//! 1. `Authorization: Bearer <token>` — when `--require-auth` is enabled and
+//!    `require_auth_middleware` has verified the token.
+//! 2. First entry of `X-Forwarded-For` — only when the TCP peer is loopback
+//!    (`127.0.0.0/8` or `::1`), i.e. a local reverse proxy forwarding to Atlas.
+//! 3. Socket peer address — fallback for unauthenticated or direct calls.
 //!
 //! Env configuration (all default 0 = disabled, pure passthrough):
 //!   ATLAS_RATE_LIMIT_RPM       — requests per minute cap
@@ -468,52 +468,9 @@ impl RateLimiter {
     }
 }
 
-/// Resolve a stable identity from the request headers + peer addr. Used by
-/// the axum middleware; exposed here so tests can reuse it.
-pub fn extract_identity(
-    headers: &axum::http::HeaderMap,
-    peer: Option<std::net::SocketAddr>,
-) -> String {
-    use axum::http::header;
-    // 1. Bearer token.
-    if let Some(v) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        && let Some(tok) = v.strip_prefix("Bearer ")
-    {
-        let tok = tok.trim();
-        if !tok.is_empty() {
-            // Hash the token so we don't retain sensitive data in the map
-            // keys or Prometheus labels (if ever exposed).
-            return format!("bearer:{}", hash_token(tok));
-        }
-    }
-    // 2. X-Forwarded-For.
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        && let Some(first) = xff.split(',').next()
-    {
-        let first = first.trim();
-        if !first.is_empty() {
-            return format!("xff:{first}");
-        }
-    }
-    // 3. Peer socket.
-    match peer {
-        Some(addr) => format!("peer:{}", addr.ip()),
-        None => "peer:unknown".to_string(),
-    }
-}
-
-/// FNV-1a 64-bit hash. Avoids pulling a crypto dep; unnecessary here since
-/// we only need a stable opaque label, not collision resistance.
-fn hash_token(tok: &str) -> String {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in tok.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    format!("{h:016x}")
-}
+#[path = "rate_limiter/identity.rs"]
+mod identity;
+pub use identity::{extract_identity, extract_identity_for_request};
 
 #[cfg(test)]
 #[path = "rate_limiter/tests.rs"]
