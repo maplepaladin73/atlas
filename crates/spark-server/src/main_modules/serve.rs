@@ -313,6 +313,13 @@ pub(super) fn build_auth_config(
                 "--auth-tokens-file / --auth-token supplied without --require-auth; \
                  tokens are loaded but the auth gate is OFF. Pass --require-auth to enforce."
             );
+        } else if args.rank == 0 && !super::serve_router::is_loopback_bind(&args.bind) {
+            tracing::warn!(
+                "auth: --require-auth is OFF on non-loopback bind {:?}; /v1/*, /tokenize, \
+                 and /detokenize will run unauthenticated. Pass --require-auth with \
+                 --auth-tokens-file to require bearer tokens.",
+                args.bind,
+            );
         }
         return Ok(None);
     }

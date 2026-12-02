@@ -64,17 +64,54 @@ fn identity_prefers_bearer_over_xff() {
 }
 
 #[test]
-fn identity_falls_back_to_xff_then_peer() {
+fn identity_falls_back_to_loopback_xff_then_peer() {
     use axum::http::{HeaderMap, HeaderValue};
     let mut h = HeaderMap::new();
     h.insert(
         "x-forwarded-for",
         HeaderValue::from_static("9.9.9.9, 1.1.1.1"),
     );
-    assert_eq!(extract_identity(&h, None), "xff:9.9.9.9");
+    let loopback_proxy: std::net::SocketAddr = "127.0.0.1:9000".parse().unwrap();
+    assert_eq!(extract_identity(&h, Some(loopback_proxy)), "xff:9.9.9.9");
+    let v6_loopback: std::net::SocketAddr = "[::1]:9000".parse().unwrap();
+    assert_eq!(extract_identity(&h, Some(v6_loopback)), "xff:9.9.9.9");
+
     let empty = HeaderMap::new();
-    let peer: std::net::SocketAddr = "127.0.0.1:9000".parse().unwrap();
-    assert_eq!(extract_identity(&empty, Some(peer)), "peer:127.0.0.1");
+    assert_eq!(
+        extract_identity(&empty, Some(loopback_proxy)),
+        "peer:127.0.0.1"
+    );
+}
+
+#[test]
+fn identity_ignores_spoofed_xff_and_unverified_bearer_from_remote_peers() {
+    use axum::http::{HeaderMap, HeaderValue, header};
+    let mut h = HeaderMap::new();
+    h.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("203.0.113.99, 1.1.1.1"),
+    );
+    let remote_peer: std::net::SocketAddr = "198.51.100.7:43210".parse().unwrap();
+    assert_eq!(
+        extract_identity(&h, Some(remote_peer)),
+        "peer:198.51.100.7",
+        "non-loopback peers cannot spoof X-Forwarded-For"
+    );
+    assert_eq!(
+        extract_identity(&h, None),
+        "peer:unknown",
+        "missing peer socket must not trust X-Forwarded-For"
+    );
+
+    h.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer spoofed-unverified-token"),
+    );
+    assert_eq!(
+        extract_identity_for_request(&h, Some(remote_peer), false),
+        "peer:198.51.100.7",
+        "unauthenticated server ignores unverified Bearer headers for rate limiting"
+    );
 }
 
 #[test]
