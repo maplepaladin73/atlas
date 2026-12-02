@@ -13,20 +13,19 @@
 //! (`dflash_width::DraftSurvival`, shared with the GLM lane); this module
 //! prices those actions and picks the maximum-scoring width.
 //!
-//! The verify cost model is measured online: a decayed least-squares fit of
-//! verify-step milliseconds over verify rows, fed by the scheduler's own
-//! per-step timing (`verify_us`), seeded with a prior of 57.4 ms +
-//! 8.15 ms/row measured on the production TP2 pair (2026-12-01 fixed-width
-//! sweep). Solo steps fit the whole pass; batched steps fit the joint pass
-//! once (total rows), and each lane's width is then scored against its cost
-//! share — the fixed part divided across the lanes sharing the pass.
+//! The verify cost model is anchored to the controlled production TP2 sweep
+//! from 2026-12-01: 57.4 ms + 8.15 ms/row. Scheduler measurements are still
+//! logged, and an experimental decayed least-squares fit can be enabled with
+//! `ATLAS_HY4_ONLINE_COST_FIT=1`, but online fitting is off by default. The
+//! first width-zero validation showed why: sparse probe widths plus one cold
+//! proposal sample made the recursion extrapolate a physically impossible
+//! proposal curve, which then locked the controller into serial decode.
 //!
-//! The proposal cost model is likewise a decayed least-squares fit, but over
-//! draft count. It is seeded from the 2026-12-01 fixed-width production
-//! sweep (6.58 ms + 2.39 ms/draft scheduler wall time); override it with
-//! `ATLAS_HY4_PROPOSE_PRIOR=base_ms,draft_ms`. Only solo proposal timings
-//! train the fit. Multi-lane proposals are logged but not fitted yet because
-//! their trunk/head costs amortize differently across lanes.
+//! The proposal cost model is likewise anchored to the controlled sweep:
+//! 6.58 ms + 2.39 ms/draft scheduler wall time. Override it with
+//! `ATLAS_HY4_PROPOSE_PRIOR=base_ms,draft_ms`. Multi-lane proposals are
+//! logged but never fitted yet because their trunk/head costs amortize
+//! differently across lanes.
 //!
 //! Speculative steps also pay scheduler/acceptance overhead outside the
 //! measured verify and proposal calls. That residual is priced with
@@ -48,7 +47,10 @@
 //! `ATLAS_HY4_WIDTH_LOG=1` traces the fits and each width decision.
 
 use super::dflash_width::{DraftSurvival, MAX_DRAFTS};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[path = "hy4_width_config.rs"]
 mod config;
@@ -62,8 +64,9 @@ pub(crate) fn width_cap() -> usize {
 }
 
 /// Decayed least-squares fit of milliseconds over a one-dimensional width or
-/// row count. The prior is implanted as weighted synthetic samples so the
-/// fit has a sane two-parameter shape before live widths diversify.
+/// row count. The controlled-sweep prior is implanted as weighted synthetic
+/// samples. Production uses that prior directly unless online fitting is
+/// explicitly enabled for experimentation.
 struct CostFit {
     prior_base_ms: f64,
     prior_row_ms: f64,
@@ -146,31 +149,41 @@ pub(crate) fn record_verify_cost(rows: usize, ms: f64) {
     if rows == 0 || !ms.is_finite() || ms <= 0.0 {
         return;
     }
+    let train = online_cost_fit_enabled();
     let mut fit = verify_fit().lock().unwrap();
-    fit.add(rows as f64, ms);
+    if train {
+        fit.add(rows as f64, ms);
+    }
     if log_enabled() {
         let (base, row) = fit.coefficients();
         tracing::info!(
-            "HY4 width fit: rows={rows} ms={ms:.1} -> base={base:.1} row={row:.2} (w={:.0})",
+            "HY4 width fit: rows={rows} ms={ms:.1} -> base={base:.1} row={row:.2} (w={:.0} train={train})",
             fit.w
         );
     }
 }
 
-/// Record one measured DFly proposal. Solo proposals train the online fit;
-/// multi-lane joint proposals are only logged because their fixed head/trunk
-/// cost is shared across lanes and is not yet separable in this fit.
+/// Record one measured DFly proposal. The first solo sample is warmup and
+/// never trains; later solo samples train only when online cost fitting is
+/// explicitly enabled. Multi-lane joint proposals are only logged because
+/// their fixed head/trunk cost is shared across lanes and is not yet
+/// separable in this fit.
 pub(crate) fn record_propose_cost(width: usize, lanes: usize, ms: f64) {
     if width == 0 || lanes == 0 || !ms.is_finite() || ms <= 0.0 {
         return;
     }
     if lanes == 1 {
+        static WARMUP_SEEN: AtomicBool = AtomicBool::new(false);
+        let warmup = !WARMUP_SEEN.swap(true, Ordering::Relaxed);
+        let train = online_cost_fit_enabled() && !warmup;
         let mut fit = propose_fit().lock().unwrap();
-        fit.add(width as f64, ms);
+        if train {
+            fit.add(width as f64, ms);
+        }
         if log_enabled() {
             let (base, draft) = fit.coefficients();
             tracing::info!(
-                "HY4 propose fit: width={width} lanes={lanes} ms={ms:.1} -> base={base:.1} draft={draft:.2} (w={:.0})",
+                "HY4 propose fit: width={width} lanes={lanes} ms={ms:.1} -> base={base:.1} draft={draft:.2} (w={:.0} train={train} warmup={warmup})",
                 fit.w
             );
         }

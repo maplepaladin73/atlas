@@ -22,6 +22,11 @@ pub(super) fn fixed_width() -> Option<usize> {
     })
 }
 
+pub(super) fn online_cost_fit_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_HY4_ONLINE_COST_FIT").ok().as_deref() == Some("1"))
+}
+
 pub(super) fn width_zero_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("ATLAS_HY4_WIDTH_ZERO").ok().as_deref() != Some("0"))

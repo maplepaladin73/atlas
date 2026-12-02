@@ -67,6 +67,20 @@ fn degenerate_fit_falls_back_to_prior() {
 }
 
 #[test]
+fn cost_samples_do_not_retrain_without_online_fit_opt_in() {
+    if online_cost_fit_enabled() {
+        return;
+    }
+    let before_verify = verify_fit().lock().unwrap().coefficients();
+    let before_propose = propose_fit().lock().unwrap().coefficients();
+    record_verify_cost(6, 200.0);
+    record_propose_cost(5, 1, 200.0);
+    record_propose_cost(5, 1, 200.0);
+    assert_eq!(verify_fit().lock().unwrap().coefficients(), before_verify);
+    assert_eq!(propose_fit().lock().unwrap().coefficients(), before_propose);
+}
+
+#[test]
 fn predictable_text_widens_unpredictable_narrows() {
     // Survival curves are content-independent here: what matters is that
     // the chooser is monotone in acceptance. High conditional acceptance
