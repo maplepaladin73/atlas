@@ -56,7 +56,7 @@ top_k = 0
 min_p = 0.0
 
 [behavior]
-thinking_default = true
+thinking_default = false
 verbatim_prompt = true
 jinja_template = "hy_v4_flash"
 tool_call_parser = "hy4"
