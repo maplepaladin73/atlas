@@ -37,11 +37,20 @@
 //! Width 0 uses `ATLAS_HY4_SERIAL_MS` (default 58.5 ms, the measured
 //! 2026-12-01 TP2 serial prose step) as the serial action cost. Because a
 //! width-0 sequence cannot observe acceptance while it is serial, the
-//! controller periodically spends one speculative probe step and then
+//! controller periodically spends one narrow speculative probe step and then
 //! re-prices the action. `ATLAS_HY4_WIDTH_ZERO=0` disables width 0,
 //! `ATLAS_HY4_WIDTH_PROBE_SERIAL=n` sets the serial-step probe interval
-//! (default 64), and `ATLAS_HY4_WIDTH_ZERO_MARGIN=x` requires serial to be
-//! `x` times as efficient before width 0 wins (default 1.0).
+//! (default 64), and `ATLAS_HY4_WIDTH_PROBE_SERIAL_MAX=n` caps the backed-off
+//! interval (default 256). A probe that leaves the controller in width 0
+//! backs the next probe off geometrically; a probe that re-enters speculation
+//! resets the cadence. `ATLAS_HY4_WIDTH_PROBE_WIDTH=w` caps probe width
+//! (default 1; 0 probes at the best nonzero width). The serial/speculative
+//! threshold is controlled by `ATLAS_HY4_WIDTH_ZERO_MARGIN=x`, requiring serial to be
+//! `x` times as efficient before width 0 wins (default 1.0). HY4 prices cold
+//! acceptance with `ATLAS_HY4_WIDTH_ACCEPTANCE_PRIOR=h,w` (default 0.35,1.0)
+//! instead of the GLM lane's optimistic prior; the first width-0 decision is
+//! an immediate narrow probe, after which evidence rather than optimism owns
+//! exploration.
 //!
 //! `ATLAS_HY4_FIXED_WIDTH=w` pins a nonzero width instead (cost sweeps), and
 //! `ATLAS_HY4_WIDTH_LOG=1` traces the fits and each width decision.
@@ -90,6 +99,10 @@ const SPEC_OVERHEAD_PRIOR_MS: f64 = 2.6;
 /// 17.09 tok/s serial prose control measured on the production TP2 pair,
 /// 2026-12-01 (`disable_mtp=true`, zero verify rows): 1000/17.09 ≈ 58.5 ms.
 const SERIAL_PRIOR_MS: f64 = 58.5;
+/// Skeptical HY4 cold-acceptance prior. Unlike GLM, HY4 does not need an
+/// optimistic prior for exploration because width-0 probes own that job.
+const ACCEPTANCE_PRIOR_H: f32 = 0.35;
+const ACCEPTANCE_PRIOR_W: f32 = 1.0;
 
 impl CostFit {
     fn seeded(prior_base_ms: f64, prior_row_ms: f64) -> Self {
@@ -196,9 +209,24 @@ pub(crate) fn record_propose_cost(width: usize, lanes: usize, ms: f64) {
 
 /// Per-sequence width-0/probe state. Unlike `DraftSurvival`, this is HY4
 /// policy state rather than an acceptance statistic.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub(crate) struct WidthState {
     serial_steps: u32,
+    probe_backoff: u32,
+    probe_pending: bool,
+}
+
+impl Default for WidthState {
+    fn default() -> Self {
+        Self {
+            // A cold sequence has no acceptance evidence. Probe immediately
+            // at width 1, then either enter speculation on evidence or fall
+            // back to serial without paying the optimistic wide cold start.
+            serial_steps: probe_interval(),
+            probe_backoff: 0,
+            probe_pending: false,
+        }
+    }
 }
 
 fn nonzero_width_for_cost(
@@ -209,6 +237,8 @@ fn nonzero_width_for_cost(
     verify_row_ms: f64,
     propose_base: f64,
     propose_draft_ms: f64,
+    prior_h: f32,
+    prior_w: f32,
 ) -> (usize, f64) {
     let lanes = lanes.max(1) as f64;
     let mut best = 1usize;
@@ -220,7 +250,7 @@ fn nonzero_width_for_cost(
         // multi-lane correction-head sharing is measured and fitted.
         let propose_cost = propose_base / lanes + propose_draft_ms * w as f64;
         let overhead_cost = spec_overhead_ms() / lanes;
-        let score = f64::from(survival.expected_posterior(w))
+        let score = f64::from(survival.expected_posterior_with_prior(w, prior_h, prior_w))
             / (verify_cost + propose_cost + overhead_cost);
         if score > best_score {
             best_score = score;
@@ -240,6 +270,8 @@ fn economic_width_for_cost(
     propose_draft_ms: f64,
     serial_ms: f64,
     zero_margin: f64,
+    prior_h: f32,
+    prior_w: f32,
 ) -> (usize, usize, f64, f64) {
     let (best, best_score) = nonzero_width_for_cost(
         survival,
@@ -249,6 +281,8 @@ fn economic_width_for_cost(
         verify_row_ms,
         propose_base,
         propose_draft_ms,
+        prior_h,
+        prior_w,
     );
     let serial_score = 1.0 / serial_ms;
     let economic = if serial_score * zero_margin >= best_score {
@@ -323,6 +357,7 @@ pub(crate) fn plan_width(survival: &DraftSurvival, max_width: usize, lanes: usiz
     let (propose_base, propose_draft_ms) = propose_fit().lock().unwrap().coefficients();
     let serial = serial_ms();
     let margin = width_zero_margin();
+    let (prior_h, prior_w) = acceptance_prior();
     let (mut economic, best_nonzero, best_score, serial_score) = economic_width_for_cost(
         survival,
         cap,
@@ -333,6 +368,8 @@ pub(crate) fn plan_width(survival: &DraftSurvival, max_width: usize, lanes: usiz
         propose_draft_ms,
         serial,
         margin,
+        prior_h,
+        prior_w,
     );
     if !width_zero_enabled() {
         economic = best_nonzero;
@@ -348,10 +385,23 @@ pub(crate) fn plan_width(survival: &DraftSurvival, max_width: usize, lanes: usiz
         propose_draft_ms,
         serial_ms: serial,
         overhead_ms: spec_overhead_ms(),
-        expected: survival.expected_posterior(best_nonzero),
+        expected: survival.expected_posterior_with_prior(best_nonzero, prior_h, prior_w),
         cap,
         lanes,
         probeable: true,
+    }
+}
+
+fn backed_off_probe_interval(base: u32, state: &WidthState) -> u32 {
+    let max = probe_max_interval().max(base);
+    let shift = state.probe_backoff.min(16);
+    base.saturating_mul(1u32 << shift).min(max)
+}
+
+fn probe_width(best_nonzero: usize) -> usize {
+    match configured_probe_width() {
+        0 => best_nonzero,
+        width => best_nonzero.min(width),
     }
 }
 
@@ -359,15 +409,23 @@ fn apply_probe(
     economic: usize,
     best_nonzero: usize,
     state: &mut WidthState,
-    interval: u32,
+    base_interval: u32,
 ) -> (usize, bool) {
     if economic != 0 {
         state.serial_steps = 0;
+        state.probe_backoff = 0;
+        state.probe_pending = false;
         return (economic, false);
     }
+    if state.probe_pending {
+        state.probe_pending = false;
+        state.probe_backoff = state.probe_backoff.saturating_add(1);
+    }
+    let interval = backed_off_probe_interval(base_interval, state);
     if state.serial_steps >= interval {
         state.serial_steps = 0;
-        return (best_nonzero, true);
+        state.probe_pending = true;
+        return (probe_width(best_nonzero), true);
     }
     state.serial_steps = state.serial_steps.saturating_add(1);
     (0, false)

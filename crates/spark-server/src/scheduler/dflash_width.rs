@@ -203,9 +203,21 @@ impl DraftSurvival {
     /// lucky narrow accept into repeated deep verifies on low-survival prose.
     pub(crate) fn expected_posterior(&self, width: usize) -> f32 {
         let p = params();
+        self.expected_posterior_with_prior(width, p.prior_h, p.prior_w)
+    }
+
+    /// Expected tokens with explicit prior hyperparameters. HY4 owns
+    /// exploration through width-0 probes, so it prices cold sequences with a
+    /// skeptical prior rather than the GLM lane's optimistic one.
+    pub(crate) fn expected_posterior_with_prior(
+        &self,
+        width: usize,
+        prior_h: f32,
+        prior_w: f32,
+    ) -> f32 {
         let (mut survive, mut total) = (1.0, 1.0);
         for j in 0..width.min(MAX_DRAFTS) {
-            let mean = (self.accepted[j] + p.prior_h * p.prior_w) / (self.verified[j] + p.prior_w);
+            let mean = (self.accepted[j] + prior_h * prior_w) / (self.verified[j] + prior_w);
             survive *= mean.min(1.0);
             total += survive;
         }

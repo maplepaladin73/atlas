@@ -2,6 +2,14 @@
 
 use super::*;
 
+fn settled_state() -> WidthState {
+    WidthState {
+        serial_steps: 0,
+        probe_backoff: 0,
+        probe_pending: false,
+    }
+}
+
 fn cold_survival() -> DraftSurvival {
     let mut survival = DraftSurvival::default();
     for _ in 0..40 {
@@ -106,7 +114,7 @@ fn width_respects_cap_and_lanes() {
 }
 
 #[test]
-fn measured_cost_prior_narrows_low_survival_prose_to_width_two() {
+fn measured_cost_prior_narrows_low_survival_prose_to_width_one() {
     let mut survival = DraftSurvival::default();
     for _ in 0..10 {
         for accepted in [0, 1, 0, 1, 0, 2] {
@@ -121,8 +129,10 @@ fn measured_cost_prior_narrows_low_survival_prose_to_width_two() {
         VERIFY_PRIOR_ROW_MS,
         PROPOSE_PRIOR_BASE_MS,
         PROPOSE_PRIOR_DRAFT_MS,
+        ACCEPTANCE_PRIOR_H,
+        ACCEPTANCE_PRIOR_W,
     );
-    assert_eq!(best, 2);
+    assert_eq!(best, 1);
 }
 
 #[test]
@@ -138,6 +148,8 @@ fn proposal_cost_makes_zero_acceptance_serial() {
         PROPOSE_PRIOR_DRAFT_MS,
         SERIAL_PRIOR_MS,
         1.0,
+        ACCEPTANCE_PRIOR_H,
+        ACCEPTANCE_PRIOR_W,
     );
     assert_eq!(economic, 0);
     assert_eq!(best_nonzero, 1);
@@ -157,6 +169,8 @@ fn high_acceptance_remains_speculative_and_wide() {
         PROPOSE_PRIOR_DRAFT_MS,
         SERIAL_PRIOR_MS,
         1.0,
+        ACCEPTANCE_PRIOR_H,
+        ACCEPTANCE_PRIOR_W,
     );
     assert_eq!(economic, 5);
     assert_eq!(best_nonzero, 5);
@@ -207,6 +221,8 @@ fn below_width_one_break_even_selects_serial() {
         PROPOSE_PRIOR_DRAFT_MS,
         SERIAL_PRIOR_MS,
         1.0,
+        ACCEPTANCE_PRIOR_H,
+        ACCEPTANCE_PRIOR_W,
     );
     assert_eq!(economic, 0);
     assert_eq!(best_nonzero, 1);
@@ -226,6 +242,8 @@ fn above_width_one_break_even_remains_narrowly_speculative() {
         PROPOSE_PRIOR_DRAFT_MS,
         SERIAL_PRIOR_MS,
         1.0,
+        ACCEPTANCE_PRIOR_H,
+        ACCEPTANCE_PRIOR_W,
     );
     assert_eq!(economic, 1);
     assert_eq!(best_nonzero, 1);
@@ -233,13 +251,84 @@ fn above_width_one_break_even_remains_narrowly_speculative() {
 }
 
 #[test]
-fn width_zero_periodically_probes_best_nonzero_width() {
+fn cold_sequence_probes_immediately_without_wide_optimism() {
+    let survival = DraftSurvival::default();
+    let choice = plan_width(&survival, 5, 1);
+    assert_eq!(choice.economic, 0);
+    assert_eq!(choice.best_nonzero, 1);
     let mut state = WidthState::default();
+    assert_eq!(
+        apply_probe(choice.economic, choice.best_nonzero, &mut state, 64),
+        (1, true)
+    );
+}
+
+#[test]
+fn one_accepted_narrow_probe_reenters_speculation() {
+    let mut survival = DraftSurvival::default();
+    survival.record(1, 1);
+    let (economic, best_nonzero, spec_score, serial_score) = economic_width_for_cost(
+        &survival,
+        5,
+        1,
+        VERIFY_PRIOR_BASE_MS,
+        VERIFY_PRIOR_ROW_MS,
+        PROPOSE_PRIOR_BASE_MS,
+        PROPOSE_PRIOR_DRAFT_MS,
+        SERIAL_PRIOR_MS,
+        1.0,
+        ACCEPTANCE_PRIOR_H,
+        ACCEPTANCE_PRIOR_W,
+    );
+    assert_eq!(economic, 2);
+    assert_eq!(best_nonzero, 2);
+    assert!(spec_score > serial_score);
+}
+
+#[test]
+fn width_zero_periodically_probes_narrow_width() {
+    let mut state = settled_state();
     for _ in 0..3 {
         assert_eq!(apply_probe(0, 2, &mut state, 3), (0, false));
     }
-    assert_eq!(apply_probe(0, 2, &mut state, 3), (2, true));
+    assert_eq!(apply_probe(0, 2, &mut state, 3), (1, true));
     assert_eq!(state.serial_steps, 0);
     assert_eq!(apply_probe(2, 2, &mut state, 3), (2, false));
     assert_eq!(state.serial_steps, 0);
+    assert_eq!(state.probe_backoff, 0);
+    assert!(!state.probe_pending);
+}
+
+#[test]
+fn losing_probes_back_off_and_winning_probe_resets() {
+    let mut state = settled_state();
+    for _ in 0..3 {
+        assert_eq!(apply_probe(0, 2, &mut state, 3), (0, false));
+    }
+    assert_eq!(apply_probe(0, 2, &mut state, 3), (1, true));
+
+    // The probe did not re-enter speculation. The next serial decision
+    // consumes that outcome and doubles the probe interval from 3 to 6.
+    assert_eq!(apply_probe(0, 2, &mut state, 3), (0, false));
+    assert_eq!(state.probe_backoff, 1);
+    for _ in 0..5 {
+        assert_eq!(apply_probe(0, 2, &mut state, 3), (0, false));
+    }
+    assert_eq!(apply_probe(0, 2, &mut state, 3), (1, true));
+
+    // Re-entering speculation is evidence that the probe cadence is not too
+    // aggressive, so the backoff hysteresis resets.
+    assert_eq!(apply_probe(2, 2, &mut state, 3), (2, false));
+    assert_eq!(state.probe_backoff, 0);
+    assert!(!state.probe_pending);
+}
+
+#[test]
+fn probe_backoff_is_capped() {
+    let state = WidthState {
+        serial_steps: 0,
+        probe_backoff: 20,
+        probe_pending: false,
+    };
+    assert_eq!(backed_off_probe_interval(64, &state), 256);
 }

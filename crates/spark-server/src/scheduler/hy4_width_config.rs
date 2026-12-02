@@ -3,7 +3,8 @@
 //! Process-static environment configuration for HY4 adaptive width.
 
 use super::{
-    PROPOSE_PRIOR_BASE_MS, PROPOSE_PRIOR_DRAFT_MS, SERIAL_PRIOR_MS, SPEC_OVERHEAD_PRIOR_MS,
+    ACCEPTANCE_PRIOR_H, ACCEPTANCE_PRIOR_W, PROPOSE_PRIOR_BASE_MS, PROPOSE_PRIOR_DRAFT_MS,
+    SERIAL_PRIOR_MS, SPEC_OVERHEAD_PRIOR_MS,
 };
 use std::sync::OnceLock;
 
@@ -40,6 +41,44 @@ pub(super) fn probe_interval() -> u32 {
             .and_then(|v| v.trim().parse().ok())
             .filter(|&n| n >= 1)
             .unwrap_or(64)
+    })
+}
+
+pub(super) fn probe_max_interval() -> u32 {
+    static INTERVAL: OnceLock<u32> = OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        std::env::var("ATLAS_HY4_WIDTH_PROBE_SERIAL_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(256)
+    })
+}
+
+pub(super) fn configured_probe_width() -> usize {
+    static WIDTH: OnceLock<usize> = OnceLock::new();
+    *WIDTH.get_or_init(|| {
+        std::env::var("ATLAS_HY4_WIDTH_PROBE_WIDTH")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&n| n <= 8)
+            .unwrap_or(1)
+    })
+}
+
+pub(super) fn acceptance_prior() -> (f32, f32) {
+    static PRIOR: OnceLock<(f32, f32)> = OnceLock::new();
+    *PRIOR.get_or_init(|| {
+        let parsed = std::env::var("ATLAS_HY4_WIDTH_ACCEPTANCE_PRIOR")
+            .ok()
+            .and_then(|spec| {
+                let (h, w) = spec.split_once(',')?;
+                let h = h.trim().parse::<f32>().ok()?;
+                let w = w.trim().parse::<f32>().ok()?;
+                (h.is_finite() && (0.0..=1.0).contains(&h) && w.is_finite() && w > 0.0)
+                    .then_some((h, w))
+            });
+        parsed.unwrap_or((ACCEPTANCE_PRIOR_H, ACCEPTANCE_PRIOR_W))
     })
 }
 
