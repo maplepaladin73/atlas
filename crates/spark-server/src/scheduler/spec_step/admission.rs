@@ -6,7 +6,7 @@ use crate::scheduler::ActiveSeq;
 pub(in crate::scheduler) fn self_spec(a: &ActiveSeq, slots_covered: bool) -> bool {
     // These lanes either omit scores or return raw rather than processed
     // logprobs. Requested scores continue through supported MTP or decode.
-    slots_covered && a.grammar_state.is_none() && a.top_logprobs.is_none()
+    slots_covered && !a.disable_mtp && a.grammar_state.is_none() && a.top_logprobs.is_none()
 }
 
 pub(in crate::scheduler) fn ngram(
@@ -46,5 +46,16 @@ mod tests {
         a.temperature = 0.7;
         assert!(!ngram(&a, true, Some(44)));
         assert!(self_spec(&a, true), "preserve previous self-spec admission");
+    }
+
+    #[test]
+    fn disable_mtp_declines_ngram_and_self_spec() {
+        let (mut a, _rx) = test_seq(vec![], 1, None, 40);
+        a.temperature = 0.0;
+        assert!(self_spec(&a, true));
+        assert!(ngram(&a, true, Some(44)));
+        a.disable_mtp = true;
+        assert!(!self_spec(&a, true));
+        assert!(!ngram(&a, true, Some(44)));
     }
 }
