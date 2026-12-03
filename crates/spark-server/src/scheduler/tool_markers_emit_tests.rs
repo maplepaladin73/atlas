@@ -196,3 +196,51 @@ fn glm_native_values_resolve_alone_and_a_runaway_envelope_is_still_cut() {
     assert!(finished);
     assert_eq!(guard, Some("tool_envelope_stuck"));
 }
+
+const HY4_TOOL_CALL: u32 = 120_033;
+const HY4_TOOL_CALL_END: u32 = 120_034;
+const HY4_CALLS: (u32, u32) = (120_035, 120_036);
+const HY4_KEY: (u32, u32) = (120_040, 120_041);
+const HY4_VALUE: (u32, u32) = (120_042, 120_043);
+
+fn hy4() -> ToolMarkers {
+    ToolMarkers::from_vocab([
+        (27, "<"),
+        (28, "="),
+        (29, ">"),
+        (510, "</"),
+        (15704, "parameter"),
+        (HY4_VALUE.0, "<arg_value:opensource>"),
+        (HY4_VALUE.1, "</arg_value:opensource>"),
+    ])
+    .unwrap()
+}
+
+fn hy4_write(body_tokens: usize) -> Vec<u32> {
+    let mut t = vec![HY4_CALLS.0, HY4_TOOL_CALL, 7];
+    t.extend([HY4_KEY.0, 9, HY4_KEY.1, HY4_VALUE.0, 11, HY4_VALUE.1]);
+    t.extend([HY4_KEY.0, 12, HY4_KEY.1, HY4_VALUE.0]);
+    body(&mut t, body_tokens, [510, 611, 29]);
+    t.extend([HY4_VALUE.1, HY4_TOOL_CALL_END, HY4_CALLS.1]);
+    t
+}
+
+#[test]
+fn hy4_native_value_markers_let_a_large_write_finish() {
+    let (finished, guard, inside) = run(
+        Some(hy4()),
+        HY4_TOOL_CALL,
+        HY4_TOOL_CALL_END,
+        &hy4_write(1500),
+    );
+    assert!(!finished, "guard fired: {guard:?}");
+    assert!(!inside);
+    let (finished, guard, _) = run(
+        Some(qwen()),
+        HY4_TOOL_CALL,
+        HY4_TOOL_CALL_END,
+        &hy4_write(1500),
+    );
+    assert!(finished);
+    assert_eq!(guard, Some("tool_envelope_stuck"));
+}

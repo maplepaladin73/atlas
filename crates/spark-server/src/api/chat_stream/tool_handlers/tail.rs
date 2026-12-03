@@ -64,7 +64,7 @@ pub(crate) fn handle_tool_call_end(
             return;
         }
         if !ctx.state.tool_guard.enabled {
-            flush_buffered_tool_chunks(state, idx, deltas);
+            flush_buffered_tool_chunks(state, ctx, idx, deltas);
         }
         let reference = ctx.state.reference_mode;
         if !reference && state.tool_arg_dedup_within.check(&name, &args_json) {
@@ -92,7 +92,7 @@ pub(crate) fn handle_tool_call_end(
                     .cancel_flag
                     .store(true, std::sync::atomic::Ordering::Release);
             } else {
-                flush_buffered_tool_chunks(state, idx, deltas);
+                flush_buffered_tool_chunks(state, ctx, idx, deltas);
             }
         }
         if !state.stop_string_triggered {

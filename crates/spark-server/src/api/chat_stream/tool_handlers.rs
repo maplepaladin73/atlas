@@ -58,14 +58,36 @@ fn emit_or_buffer_tool_delta(
             chunks.push(delta);
         }
     } else {
+        if matches!(delta, StreamDelta::ToolCallStart { .. }) {
+            bump_f12_tool_call_count(
+                &mut state.tool_calls_emitted_count,
+                ctx.max_tool_calls_per_response,
+                &mut state.stop_string_triggered,
+            );
+        }
         deltas.push(delta);
     }
 }
 
 /// Flush all buffered deltas for tool-call `idx` into `deltas`.
 /// No-op when retry is disabled (deltas were emitted directly).
-fn flush_buffered_tool_chunks(state: &mut StreamState, idx: usize, deltas: &mut DeltaVec) {
+fn flush_buffered_tool_chunks(
+    state: &mut StreamState,
+    ctx: &StreamCtx,
+    idx: usize,
+    deltas: &mut DeltaVec,
+) {
     if let Some(chunks) = state.buffered_tool_chunks.remove(&idx) {
+        if chunks
+            .iter()
+            .any(|c| matches!(c, StreamDelta::ToolCallStart { .. }))
+        {
+            bump_f12_tool_call_count(
+                &mut state.tool_calls_emitted_count,
+                ctx.max_tool_calls_per_response,
+                &mut state.stop_string_triggered,
+            );
+        }
         deltas.extend(chunks);
     }
 }
@@ -294,11 +316,6 @@ pub(super) fn handle_tool_call_start(
     state
         .streaming_tool_args
         .insert(idx, (name.clone(), String::new()));
-    bump_f12_tool_call_count(
-        &mut state.tool_calls_emitted_count,
-        ctx.max_tool_calls_per_response,
-        &mut state.stop_string_triggered,
-    );
     let start = StreamDelta::ToolCallStart {
         index: idx,
         id: tc_id,
@@ -452,7 +469,7 @@ pub(super) fn handle_tool_call_delta(
         // `emit_or_buffer_tool_delta` just adds the args delta.
         emit_or_buffer_tool_delta(state, ctx, idx, frag, deltas);
         if !ctx.state.tool_guard.enabled {
-            flush_buffered_tool_chunks(state, idx, deltas);
+            flush_buffered_tool_chunks(state, ctx, idx, deltas);
         }
     }
 }
