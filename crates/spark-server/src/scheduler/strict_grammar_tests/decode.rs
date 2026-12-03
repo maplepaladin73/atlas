@@ -78,6 +78,55 @@ fn a_first_token_inside_think_is_neither_masked_nor_consumed() {
 }
 
 #[test]
+fn auto_tool_grammar_defers_past_open_think_and_suppresses_tool_opener() {
+    let mut sink = ResponseSink::Blocking(None);
+    let parser: std::sync::Arc<dyn crate::tool_parser::ToolCallParser> =
+        std::sync::Arc::from(crate::tool_parser::ToolCallFormat::Hy4.into_parser());
+    let tools = vec![crate::tool_parser::ToolDefinition {
+        tool_type: "function".into(),
+        function: crate::tool_parser::FunctionDefinition {
+            name: "write_file".into(),
+            description: None,
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            })),
+        },
+    }];
+    let mut gs = compile_grammar_state(
+        &mut engine(),
+        &Some(GrammarSpec::ToolCall {
+            tools,
+            parser,
+            use_triggers: true,
+        }),
+        &[EOS],
+        true,
+        None,
+        Some(RAW_TOP),
+        &mut sink,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!gs.masks_first_token());
+    let tok = first(Some(&mut gs), &[2047]).unwrap();
+    assert_ne!(
+        tok, RAW_TOP,
+        "tool opener must be suppressed during <think>"
+    );
+    assert_eq!(gs.num_history_steps(), 0);
+}
+
+#[test]
+fn sample_first_token_with_grammar_reads_fp32_logits_without_bf16_aliasing() {
+    crate::scheduler::cancel_test_model::FP32_PTR_LOGITS.set(true);
+    let res = first(Some(&mut strict()), &[2047]);
+    crate::scheduler::cancel_test_model::FP32_PTR_LOGITS.set(false);
+    assert_eq!(res.unwrap(), u32::from(b'{'));
+}
+
+#[test]
 fn a_first_token_refusal_fails_a_strict_grammar_only() {
     let suppress = [&JSON_STARTS[..], &[2047]].concat();
     let err = first(Some(&mut strict()), &suppress).unwrap_err();

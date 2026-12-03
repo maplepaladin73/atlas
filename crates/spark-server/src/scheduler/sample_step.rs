@@ -529,15 +529,23 @@ pub fn sample_token_with_grammar(
     }
 
     let vocab_size = model.vocab_size();
-    let mut bf16_buf = vec![0u8; vocab_size * 2];
-    model.copy_logits_to_host(logits, &mut bf16_buf)?;
-    let mut f32_logits: Vec<f32> = (0..vocab_size)
-        .map(|i| {
-            let lo = bf16_buf[i * 2];
-            let hi = bf16_buf[i * 2 + 1];
-            bf16_to_f32(lo, hi)
-        })
-        .collect();
+    let mut f32_logits: Vec<f32> = if model.logits_ptr_is_fp32(logits) {
+        let mut buf = vec![0u8; vocab_size * 4];
+        model.copy_logits_to_host(logits, &mut buf)?;
+        let f32_slice: &[f32] =
+            unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const f32, vocab_size) };
+        f32_slice.to_vec()
+    } else {
+        let mut bf16_buf = vec![0u8; vocab_size * 2];
+        model.copy_logits_to_host(logits, &mut bf16_buf)?;
+        (0..vocab_size)
+            .map(|i| {
+                let lo = bf16_buf[i * 2];
+                let hi = bf16_buf[i * 2 + 1];
+                bf16_to_f32(lo, hi)
+            })
+            .collect()
+    };
     for &id in suppress_ids {
         if (id as usize) < vocab_size {
             f32_logits[id as usize] = f32::NEG_INFINITY;
@@ -642,6 +650,19 @@ pub fn sample_first_token(
     let gs = match grammar_state {
         Some(gs) if gs.masks_first_token() => gs,
         reasoning => {
+            let mut combined;
+            let suppress = match reasoning
+                .as_deref()
+                .and_then(GrammarState::first_token_suppress)
+            {
+                Some(op) if !suppress_ids.contains(&op) => {
+                    combined = Vec::with_capacity(suppress_ids.len() + 1);
+                    combined.extend_from_slice(suppress_ids);
+                    combined.push(op);
+                    combined.as_slice()
+                }
+                _ => suppress_ids,
+            };
             let tok = sample_token(
                 model,
                 logits,
@@ -649,7 +670,7 @@ pub fn sample_first_token(
                 top_k,
                 top_p,
                 min_p,
-                suppress_ids,
+                suppress,
                 levers,
             )?;
             // A native tool opener ends that reasoning as the grammar's first

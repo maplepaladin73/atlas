@@ -27,6 +27,39 @@ fn poolside_holds_headers_until_complete_on_every_model() {
 }
 
 #[test]
+fn truncated_held_poolside_call_reports_length_not_tool_calls() {
+    let mut partial = vec![END];
+    partial.extend_from_slice(&CALL[..CALL.len() - 2]);
+    let len = partial.len();
+    let (ctx, mut state, deltas) = stream_for_request(app(false), true, partial, request());
+    assert!(
+        deltas
+            .iter()
+            .all(|d| !matches!(d, ir::StreamDelta::ToolCallStart { .. }))
+    );
+    state.guard_stop = Some("tool_envelope_stuck");
+    let done = crate::api::chat_stream::handle_done::handle_done(
+        &mut state,
+        &ctx,
+        "length".into(),
+        len,
+        1.0,
+        1.0,
+        0,
+        0,
+        0,
+    );
+    let finish = done
+        .into_iter()
+        .find_map(|d| match d {
+            ir::StreamDelta::Finish { reason, .. } => Some(reason),
+            _ => None,
+        })
+        .expect("a finish delta");
+    assert_eq!(finish, ir::FinishReason::Length);
+}
+
+#[test]
 fn non_poolside_headers_still_stream_immediately() {
     // Non-guard streaming path: release the header immediately (the guard
     // would hold it until call end; the fixture enables it via Policy::default).

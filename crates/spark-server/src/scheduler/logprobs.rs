@@ -39,29 +39,30 @@ pub fn extract_verify_logprobs(
 ) -> Vec<crate::api::TokenLogprobs> {
     let k = tokens.len();
     let vocab = model.vocab_size();
-    let mut buf = vec![0u8; k * vocab * 2]; // BF16
+    let is_fp32 = model.decode_logits_fp32();
+    let elem = if is_fp32 { 4 } else { 2 };
+    let mut buf = vec![0u8; k * vocab * elem];
     if model
         .copy_logits_to_host(
-            model.logits_buffer_ptr().offset(row_base * vocab * 2),
+            model.logits_buffer_ptr().offset(row_base * vocab * elem),
             &mut buf,
         )
         .is_err()
     {
         return Vec::new();
     }
+    let mut f32_logits = Vec::with_capacity(vocab);
     tokens
         .iter()
         .enumerate()
         .map(|(i, &tok)| {
-            let slice = &buf[i * vocab * 2..(i + 1) * vocab * 2];
-            // BF16 → FP32 expansion
-            let f32_logits: Vec<f32> = (0..vocab)
-                .map(|j| {
-                    let lo = slice[j * 2];
-                    let hi = slice[j * 2 + 1];
-                    bf16_to_f32(lo, hi)
-                })
-                .collect();
+            let slice = &buf[i * vocab * elem..(i + 1) * vocab * elem];
+            crate::scheduler::verify_pipeline_helper::dequant_into(
+                slice,
+                is_fp32,
+                vocab,
+                &mut f32_logits,
+            );
             extract_logprobs_from_f32(&f32_logits, tok, k_logprobs as usize)
         })
         .collect()

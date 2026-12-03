@@ -98,8 +98,8 @@ impl ToolMarkers {
         let (mut value_open, mut value_close) = (Vec::new(), Vec::new());
         for (id, text) in vocab {
             match text {
-                "<arg_value>" => value_open.push(id),
-                "</arg_value>" => value_close.push(id),
+                "<arg_value>" | "<arg_value:opensource>" => value_open.push(id),
+                "</arg_value>" | "</arg_value:opensource>" => value_close.push(id),
                 _ => {}
             }
             if text.trim_start() == "<" {

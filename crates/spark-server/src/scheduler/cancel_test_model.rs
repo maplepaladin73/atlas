@@ -46,6 +46,7 @@ thread_local! {
     /// What [`Model::verify_bit_exact`] answers on this test thread (an
     /// `ATLAS_EXACT_VERIFY` target, `verify_dflash_step::exact_picks` tests).
     pub(super) static EXACT_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static FP32_PTR_LOGITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(super) struct Script {
@@ -195,6 +196,9 @@ impl Model for TestModel {
     fn alloc_sequence(&self) -> Result<SequenceState> {
         Ok(SequenceState::host_only(0))
     }
+    fn logits_ptr_is_fp32(&self, _: DevicePtr) -> bool {
+        FP32_PTR_LOGITS.get()
+    }
     fn decode_logits_fp32(&self) -> bool {
         self.host_logits
     }
@@ -209,8 +213,18 @@ impl Model for TestModel {
             return Ok(());
         }
         assert!(self.host_logits);
+        let fp32_ptr = FP32_PTR_LOGITS.get();
         for (i, bytes) in dst.chunks_exact_mut(4).enumerate() {
-            let value = if i % 2048 == 101 { 5.0f32 } else { 0.0f32 };
+            let idx = i % 2048;
+            let value = if fp32_ptr && idx == 10 {
+                f32::from_bits(0xc000_7f7f)
+            } else if fp32_ptr && idx == usize::from(b'{') {
+                12.0f32
+            } else if idx == 101 {
+                5.0f32
+            } else {
+                0.0f32
+            };
             bytes.copy_from_slice(&value.to_ne_bytes());
         }
         Ok(())
