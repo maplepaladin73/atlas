@@ -110,7 +110,9 @@ impl Qwen3SsmLayer {
         )?;
         // ── 4+5. Fused BA GEMM + GDN gates (token-parallel) ──
         let ba_size = ctx.config.ssm_ba_size();
-        let gates_buf = ctx.buffers.ssm_gates();
+        // Write gates directly at this chunk's full-sequence offset; copying
+        // the chunk scratch into `gdn_bufs` afterwards would be a pure D2D duplicate.
+        let gates_buf = gdn_bufs.gate_beta.offset(token_offset * nv * 2 * fp32);
         let gate_stride = nv * 2;
         self.ba_gates_prefill(
             ctx,
@@ -137,7 +139,9 @@ impl Qwen3SsmLayer {
                 .map_err(|e| anyhow::anyhow!("ssm phase1: SYNC after BA+gates (M={k}): {e}"))?;
         }
         // ── 6. Batched conv1d for all N tokens ──
-        let conv_out_buf = ctx.buffers.ssm_qkvz();
+        // Conv output is already contiguous `[token, conv_dim]`, the same
+        // layout as the full-sequence GDN buffer. Write this chunk in place.
+        let conv_out_buf = gdn_bufs.qkv.offset(token_offset * conv_dim * bf16);
         ops::conv1d_update_prefill(
             ctx.gpu,
             self.conv1d_prefill_k,
@@ -173,35 +177,24 @@ impl Qwen3SsmLayer {
             stream,
         )?;
 
-        // ── 8. Copy GDN inputs to full-sequence buffers ──
-        // QKV: conv_out_buf [num_tokens, conv_dim] BF16 → gdn_bufs.qkv at token_offset
-        // This is a contiguous copy because both layouts are [N, conv_dim].
-        let qkv_dst = gdn_bufs.qkv.offset(token_offset * conv_dim * bf16);
-        ctx.gpu
-            .copy_d2d_async(conv_out_buf, qkv_dst, num_tokens * conv_dim * bf16, stream)?;
-
-        // Gate/beta: gates_buf [num_tokens, 2*nv] FP32 → gdn_bufs.gate_beta at token_offset
-        // Contiguous copy: both layouts are [N, 2*nv] FP32.
-        let gb_dst = gdn_bufs.gate_beta.offset(token_offset * gate_stride * fp32);
-        ctx.gpu
-            .copy_d2d_async(gates_buf, gb_dst, num_tokens * gate_stride * fp32, stream)?;
-
-        // Z gate: deinterleaved [num_tokens, qkvz_size] BF16, Z at offset (key_dim*2 + value_dim).
-        // Z stride in source = qkvz_size, Z stride in dest = value_dim.
-        // Strided copy: one per-token D2D async call.
+        // ── 8. Z gate to the full-sequence buffer ──
+        // QKV and gate/beta were written in place above. Z is strided inside
+        // the QKVZ rows, so it still needs one pitched copy when the caller
+        // cannot alias it (single-stream chunks reuse their projection scratch).
         let z_src_base = deinterleaved.offset((key_dim * 2 + value_dim) * bf16);
         let z_dst_base = gdn_bufs.z.offset(token_offset * gdn_bufs.z_stride * bf16);
-        let z_elem_bytes = value_dim * bf16;
-        // One pitched copy instead of a per-token D2D loop (num_tokens launches).
-        ctx.gpu.copy_d2d_2d_async(
-            z_src_base,
-            qkvz_size * bf16, // src row pitch
-            z_dst_base,
-            gdn_bufs.z_stride * bf16, // dst row pitch
-            z_elem_bytes,             // width per row
-            num_tokens,               // rows
-            stream,
-        )?;
+        if z_dst_base != z_src_base {
+            let z_elem_bytes = value_dim * bf16;
+            ctx.gpu.copy_d2d_2d_async(
+                z_src_base,
+                qkvz_size * bf16,
+                z_dst_base,
+                gdn_bufs.z_stride * bf16,
+                z_elem_bytes,
+                num_tokens,
+                stream,
+            )?;
+        }
 
         Ok(())
     }
