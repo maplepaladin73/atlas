@@ -150,15 +150,23 @@ pub(crate) async fn build_and_serve(
 
     // Model loaded, scheduler running — mark as ready.
 
+    log_bind_exposure(bind, port, host.auth().is_some());
+    let listener = bind_and_announce(&host, bind, port).await?;
+    serve_with_header_timeout(listener, app).await
+}
+
+pub(crate) fn is_loopback_bind(bind: &str) -> bool {
+    if bind.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bind.trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+pub(super) fn log_bind_exposure(bind: &str, port: u16, auth_enabled: bool) {
     let addr = format!("{bind}:{port}");
-    if bind == "0.0.0.0" {
-        tracing::warn!(
-            "Atlas is listening on {addr} — reachable from any host on the network. \
-             If this machine is on a shared LAN or has a public IP, pass \
-             --bind 127.0.0.1 (or set --require-auth and a real firewall) before \
-             accepting traffic."
-        );
-    } else if bind == "127.0.0.1" || bind == "localhost" || bind == "::1" {
+    if is_loopback_bind(bind) {
         // m00ch13 (Discord 2026-05-07): combined `--network host` with `-p 8000`
         // expecting LAN reachability and got refused from another machine. The
         // default loopback bind is correct for security, but the failure mode
@@ -168,9 +176,20 @@ pub(crate) async fn build_and_serve(
              LAN pass --bind 0.0.0.0; combine with --require-auth and \
              --auth-tokens-file for non-trusted networks."
         );
+    } else if !auth_enabled {
+        tracing::warn!(
+            "Atlas is listening on {addr} WITHOUT --require-auth — /v1/*, /tokenize, \
+             and /detokenize accept unauthenticated requests from any host able to \
+             reach {addr}. Pass --require-auth with --auth-tokens-file (or --bind \
+             127.0.0.1 behind a reverse proxy) before exposing on a shared network."
+        );
+    } else {
+        tracing::warn!(
+            "Atlas is listening on {addr} — reachable from non-loopback network peers \
+             (--require-auth is ON; pair with TLS termination and firewall rules on \
+             untrusted networks)."
+        );
     }
-    let listener = bind_and_announce(&host, bind, port).await?;
-    serve_with_header_timeout(listener, app).await
 }
 
 /// Bind the listener, then — and only then — say the server is up.

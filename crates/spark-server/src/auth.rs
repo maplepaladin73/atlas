@@ -45,6 +45,15 @@ impl AuthConfig {
     pub fn from_file(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("reading auth tokens file {}", path.display()))?;
+        #[cfg(unix)]
+        if let Some(mode) = broad_permission_bits(path) {
+            tracing::warn!(
+                "auth tokens file {} has permissions {:04o}; group/other access bits are set — \
+                 chmod 0600 recommended so local users cannot read bearer tokens",
+                path.display(),
+                mode,
+            );
+        }
         let mut tokens: Vec<Vec<u8>> = raw
             .lines()
             .map(str::trim)
@@ -118,6 +127,13 @@ fn ct_eq(a: &[u8], b: &[u8]) -> u8 {
     1u8 & ((diff as u32).wrapping_sub(1) >> 31) as u8
 }
 
+#[cfg(unix)]
+fn broad_permission_bits(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
+    ((mode & 0o077) != 0).then_some(mode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,5 +192,26 @@ mod tests {
         let path = dir.path().join("empty.txt");
         std::fs::write(&path, "# only a comment\n\n   \n").unwrap();
         assert!(AuthConfig::from_file(&path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detects_group_or_world_accessible_token_file_modes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.txt");
+        std::fs::write(&path, "secret-token\n").unwrap();
+
+        for strict in [0o600, 0o400] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(strict)).unwrap();
+            assert_eq!(broad_permission_bits(&path), None);
+            assert_eq!(AuthConfig::from_file(&path).unwrap().token_count(), 1);
+        }
+
+        for broad in [0o640, 0o644, 0o666] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(broad)).unwrap();
+            assert_eq!(broad_permission_bits(&path), Some(broad));
+            assert_eq!(AuthConfig::from_file(&path).unwrap().token_count(), 1);
+        }
     }
 }
